@@ -17,7 +17,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { agentProcess, instanceOf, intercomKey, intercomUrl } from './intercom-proc.mjs';
+import { agentProcess, instanceAlive, instanceOf, intercomKey, intercomUrl, postJson } from './intercom-proc.mjs';
 
 const { values } = parseArgs({ options: { then: { type: 'string' }, url: { type: 'string' }, ttl: { type: 'string' } } });
 let raw = '';
@@ -63,17 +63,14 @@ try {
 const chat = state.chats[chatId] ?? {};
 if (chat.at && Date.now() - chat.at < ttl) print(chat.text ?? '');
 
-chat.instance ??= instanceOf(agentProcess('cc'));
+// Una conversación reabierta en otro proceso trae el id del proceso anterior: se recalcula.
+if (!chat.instance || !instanceAlive(chat.instance)) chat.instance = instanceOf(agentProcess('cc'));
 let text = chat.text ?? '';
 if (chat.instance) {
   try {
-    const res = await fetch(`${base}/v1/tools/get_node_status`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, 'X-Session-Instance': chat.instance, 'Content-Type': 'application/json' },
-      body: '{}',
-      signal: AbortSignal.timeout(2000),
-    });
-    const j = await res.json();
+    // node:http y no fetch: con fetch, salir justo después (process.exit) puede abortar el proceso en Windows.
+    const res = await postJson(`${base}/v1/tools/get_node_status`, { Authorization: `Bearer ${key}`, 'X-Session-Instance': chat.instance }, {}, 2000);
+    const j = res.body ?? {};
     if (res.status === 404) text = ''; // este chat no usa intercom
     else if (res.status === 409) text = 'intercom: sin nombre';
     else if (j.ok) {

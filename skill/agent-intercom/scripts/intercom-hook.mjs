@@ -20,6 +20,8 @@
  * extra por mensaje ni relanzar vigilantes.
  *
  * Encuentra la sesión de su chat por el mismo id que manda la conexión MCP (X-Session-Instance, proceso del cliente).
+ * En SessionStart le dice además al servidor qué conversación tiene ese proceso y en qué carpeta (POST /v1/chat-start):
+ * un chat reabierto (--resume, /resume, VS Code) vuelve a su sesión y uno nuevo se nombra solo, sin preguntar.
  * Entrega cada mensaje una sola vez por chat. Nunca bloquea al agente: ante cualquier error responde «nada nuevo».
  * Necesita la llave (AGENT_INTERCOM_KEY o ~/.agentintercom/agent.key); la URL sale de AGENT_INTERCOM_URL o de
  * ~/.agentintercom/config.json. Node ≥ 18.
@@ -28,7 +30,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { agentProcess, instanceOf, intercomConfig, intercomKey, intercomUrl, messageNote } from './intercom-proc.mjs';
+import { agentProcess, ascii, gitInfo, instanceAlive, instanceOf, intercomConfig, intercomKey, intercomUrl, messageNote, postJson } from './intercom-proc.mjs';
 
 const { values } = parseArgs({ options: { client: { type: 'string' }, event: { type: 'string' }, url: { type: 'string' } } });
 const client = values.client === 'antigravity' || values.client === 'agy' ? 'antigravity' : values.client === 'claude' ? 'claude' : 'codex';
@@ -68,7 +70,8 @@ try {
   /* primera vez */
 }
 const chat = (chatId && state.chats[chatId]) || { instance: null, seen: [] };
-if (!chat.instance) {
+// Al empezar o reanudar se recalcula: el id guardado de esta conversación puede ser del proceso que la tuvo antes.
+if (!chat.instance || event === 'SessionStart' || !instanceAlive(chat.instance)) {
   const proc = agentProcess(client === 'codex' ? 'cx' : client === 'claude' ? 'cc' : 'agy');
   chat.instance = instanceOf(proc);
   if (client === 'claude') chat.channel = /--(dangerously-load-development-)?channels\b/.test(proc?.cmd ?? '') && (proc?.cmd ?? '').includes('server:');
@@ -80,14 +83,27 @@ const humanEvent = event === 'SessionStart' || event === 'UserPromptSubmit';
 const live = client === 'claude' && (chat.channel || process.env.CLAUDE_CODE_ENTRYPOINT === 'cli' || intercomConfig().ideLive === true);
 if (live && !humanEvent) done();
 
-const headers = { Authorization: `Bearer ${key}`, 'X-Session-Instance': chat.instance, 'Content-Type': 'application/json' };
-async function post(path, body = {}) {
-  const res = await fetch(`${base}${path}`, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(5000) });
-  return res.json();
+const headers = { Authorization: `Bearer ${key}`, 'X-Session-Instance': chat.instance };
+async function post(path, body = {}, extra = {}) {
+  return (await postJson(`${base}${path}`, { ...headers, ...extra }, body)).body ?? {};
 }
 
 let messages = [];
 try {
+  if (event === 'SessionStart' && chatId) {
+    // Qué conversación tiene este proceso y dónde trabaja: el servidor recupera su sesión o lo nombra con repo + rama.
+    const dir = String(input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd());
+    const git = gitInfo(dir);
+    const harness = client === 'claude' ? 'claude-code' : client;
+    await post('/v1/chat-start', {}, {
+      'X-Session-Chat': ascii(chatId),
+      'X-Session-Cwd': ascii(dir),
+      ...(git.suggest ? { 'X-Session-Suggest': git.suggest } : {}),
+      ...(git.tags.length ? { 'X-Session-Tags': git.tags.join(',') } : {}),
+      'X-Session-Description': ascii([`repo ${git.repo}`, git.branch ? `rama ${git.branch}` : '', harness].filter(Boolean).join(' - ')),
+      ...(process.env.INTERCOM_ASK_NAME === '1' ? {} : { 'X-Session-Auto': '1' }),
+    }).catch(() => {});
+  }
   if (humanEvent) {
     const r = await post('/v1/human-turn');
     if (r.ok) messages.push(...r.result.messages);

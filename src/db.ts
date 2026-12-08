@@ -251,6 +251,19 @@ const MIGRATIONS: string[] = [
     key_id     TEXT
   );
   `,
+  // 5: la conversación del cliente (X-Session-Chat; en Claude Code, su session id) y qué sesión tuvo por última vez:
+  //    un chat que se reabre (--resume, otro proceso) recupera su nombre y su buzón sin preguntar.
+  `
+  ALTER TABLE connections ADD COLUMN chat TEXT;
+  CREATE INDEX connections_chat ON connections (agent_id, chat);
+  CREATE TABLE chat_sessions (
+    agent_id   TEXT NOT NULL REFERENCES agents(id),
+    chat       TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, chat)
+  );
+  `,
 ];
 
 /** Versión de esquema que conoce este servidor (una copia más nueva no se restaura). */

@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { hashKey } from './keys.ts';
 import { handleRpc, SUPPORTED } from './mcp.ts';
 import { fetchAttachment, storeAttachment } from './files.ts';
-import { askName, closeConnection, createConnection, getConnection, isClaudeCode, touchConnection } from './conns.ts';
+import { askName, chatStart, closeConnection, createConnection, getConnection, isClaudeCode, touchConnection } from './conns.ts';
 import { ensureSession, type SessionMeta } from './peers.ts';
 import { takeHeld } from './inbox.ts';
 import { humanTurn } from './policy.ts';
@@ -216,6 +216,18 @@ async function handle(hub: Hub, req: IncomingMessage, res: ServerResponse, rate:
     }
   }
 
+  // Inicio de un chat (hook SessionStart): qué conversación tiene ahora ese proceso (X-Session-Chat) y en qué carpeta
+  // trabaja. Un chat reanudado vuelve a su sesión; uno sin nombre se nombra solo. Sin estado: no necesita sesión.
+  if (path === '/v1/chat-start' && req.method === 'POST') {
+    const instance = header(req, 'x-session-instance');
+    if (!instance) return sendAndClose(req, res, 400, { ok: false, error: { code: 'bad_request', message: 'Falta X-Session-Instance.' } });
+    const hint = {
+      chat: header(req, 'x-session-chat'), cwd: header(req, 'x-session-cwd'), suggest: header(req, 'x-session-suggest'),
+      description: header(req, 'x-session-description')?.slice(0, 300), tags: tagsHeader(req), auto: header(req, 'x-session-auto') === '1',
+    };
+    return sendJson(res, 200, { ok: true, result: chatStart(hub, auth.agent, instance, hint) });
+  }
+
   try {
     ctx = await buildCtx(hub, req, url, auth, res);
   } catch (e) {
@@ -325,7 +337,8 @@ function openStream(hub: Hub, ctx: Ctx, req: IncomingMessage, res: ServerRespons
   if (sessionId) hub.deliver(sessionId, client); // lo que esperaba en el buzón (una sola vez por chat)
   else if (ctx.conn) {
     const id = ctx.conn.id;
-    setTimeout(() => askName(hub, id), hub.cfg.askNameDelayMs).unref();
+    // Si el cliente no supo la carpeta, su hook SessionStart suele nombrar el chat enseguida: se le da más margen.
+    setTimeout(() => askName(hub, id), ctx.conn.naming === 'deferred' ? hub.cfg.askNameDeferMs : hub.cfg.askNameDelayMs).unref();
   }
 }
 
@@ -394,6 +407,7 @@ async function handleMcp(hub: Hub, req: IncomingMessage, res: ServerResponse, ur
         name: asked, pinned: auth.pinned, instance: header(req, 'x-session-instance'), suggest: header(req, 'x-session-suggest'),
         cwd: header(req, 'x-session-cwd'), harness: header(req, 'x-session-harness'), description: header(req, 'x-session-description'),
         channels: ch === '1' ? 1 : ch === '0' ? 0 : null, auto: header(req, 'x-session-auto') === '1', tags: tagsHeader(req),
+        chat: header(req, 'x-session-chat'), defer: header(req, 'x-session-defer') === '1',
       },
       Date.now(),
     );

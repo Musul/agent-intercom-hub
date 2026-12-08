@@ -12,6 +12,7 @@
 | `/v1/attachments/<id>` | `GET` | Descarga el adjunto (siempre `Content-Disposition: attachment`, `nosniff`, CSP `sandbox`; HTML/SVG salen como binario) |
 | `/v1/tools/<nombre>` | `POST` | Llama a una herramienta; el cuerpo son sus argumentos |
 | `/v1/human-turn` | `POST` | **Turno humano** (lo llaman los hooks cuando el usuario escribe o abre el chat). Sesión por `X-Session-Instance` o `X-Session-Name` (sin ellas → `409 session_unnamed`). Reanuda las conversaciones de esa sesión pausadas por el freno de bucles y devuelve `{address, resumedConversations, count, messages[]}` con los mensajes **retenidos** sin confirmar (al menos una vez, como `check_inbox`: los ya vistos salen con `redelivered:true` y cada cliente descarta los que ya metió en su chat; hay que confirmarlos). No es una herramienta MCP: un agente no puede «fingir» un turno humano por MCP |
+| `/v1/chat-start` | `POST` | **Inicio de un chat** (hook SessionStart). Cabeceras: `X-Session-Instance`* (el proceso), `X-Session-Chat` (la conversación), `X-Session-Cwd`/`-Suggest`/`-Tags`/`-Description`/`-Auto`. Si la conexión MCP de ese proceso aún no llegó, lo guarda 2 min y lo usa al conectar (`state: "waiting"`). Si la conversación cambió (reanudar otra), la conexión vuelve a la sesión que tuvo esa conversación, si está libre (`resumed: true`); un nombre fijo no se toca. Si sigue sin nombre, se nombra sola como en `initialize`. Responde `{state, address, resumed}`; sin instancia → `400` |
 | `/v1/join` | `POST` | Canje de una invitación (sin llave): `{"token":"aii_…"}` → `{agentId, displayName, key, keyId, label, url, scope}`. Un solo uso; caducada, usada o falsa → `401 invalid_invite` (cuenta como intento fallido por IP) |
 | `/web/` · `/web/api/*` | `GET`/`POST` | Panel web de las personas (ver abajo). Cookie de sesión propia; no acepta `Authorization` |
 | `/join` | `GET` | Página de invitación: lee el token del fragmento (`#aii_…`, nunca llega al servidor) y muestra el comando del instalador |
@@ -25,9 +26,11 @@
 | `Mcp-Session-Id` | tras `initialize` | Id de la conexión (`con_…`). Desconocida, cerrada o de otro agente → `404` (el cliente debe reinicializar) |
 | `X-Session-Name` | no | Nombre fijo de la sesión: `^[a-z0-9][a-z0-9._-]{0,47}$`. Alternativa: `?session=<nombre>`. **Con conexión con estado y sin esta cabecera, el chat nace sin nombre y se lo pide al usuario.** Sin estado y sin cabecera → `default` |
 | `X-Session-Suggest` | no | Nombre sugerido (el `headersHelper` manda repo + rama si no es la principal; si falta, la última carpeta de `X-Session-Cwd`) |
-| `X-Session-Auto` | no | `1`: en `initialize`, si el chat no trae nombre, toma la sugerencia **si ningún otro chat la tiene abierta** (retoma su buzón si existía). Si choca, el chat queda sin nombre y el formulario propone `sugerencia-2` avisando del choque. `AUTO_NAME=0` en el servidor lo desactiva |
+| `X-Session-Auto` | no | `1`: en `initialize`, si el chat no trae nombre, toma la sugerencia **si ningún otro chat la tiene abierta** (retoma su buzón si existía). Si otro chat la tiene abierta, toma la primera libre de `sugerencia-2` … `-9` (varios chats en el mismo repo, cada uno con su buzón); solo si todas están ocupadas queda sin nombre y se pregunta. `AUTO_NAME=0` en el servidor lo desactiva |
 | `X-Session-Tags` | no | Etiquetas separadas por comas (repo, rama). Solo rellenan si la sesión no tiene etiquetas; sirven para el reparto de tareas |
 | `X-Session-Instance` | no | Id estable del chat en el cliente: una conexión nueva con el mismo id recupera el nombre sin preguntar y cierra las anteriores. **Sin estado** (REST, sin `X-Session-Name`), resuelve a la sesión de la conexión abierta de ese chat: así los hooks y plugins del mismo chat encuentran su buzón (`404 unknown_instance` si no hay chat abierto, `409 session_unnamed` si aún no tiene nombre) |
+| `X-Session-Chat` | no | Id de la **conversación** en el cliente (Claude Code: su `session_id`, el mismo al reabrirla con `--resume` o desde VS Code). En `initialize`, antes del nombre automático, recupera la sesión que tuvo esa conversación (si ningún otro chat la tiene abierta); la misma conversación en otro proceso no cuenta como «otro chat». Se recuerda `CHAT_KEEP_DAYS` (90) |
+| `X-Session-Defer` | no | `1`: el cliente no supo la carpeta del proyecto (no manda sugerencia); su hook SessionStart la dirá por `/v1/chat-start`. El formulario espera `ASK_NAME_DEFER_MS` (8 s) en vez de `ASK_NAME_DELAY_MS` |
 | `X-Intercom-Channels` | no | `1`/`0`: el cliente (Claude Code) tiene o no el canal activo. Con `0` no se cuenta como entrega automática |
 | `X-Intercom-Listener` | no | `1` en un stream GET sin estado: es un oyente que avisa al agente (vigilante, extensión de pi) y cuenta como entrega automática |
 | `X-Session-Description` | no | Descripción inicial (máx. 300) |
@@ -37,6 +40,10 @@
 Una clave **fijada** a una sesión ignora la ausencia del header y rechaza (`400 session_pinned`) otro nombre.
 
 ### Nombre de la sesión de un chat
+
+Orden al conectar un chat sin `X-Session-Name`: (1) misma instancia que reconecta → su sesión; (2) misma conversación
+(`X-Session-Chat`) → la sesión que tuvo, si está libre; (3) con `X-Session-Auto` → la sugerencia o `-2` … `-9`;
+(4) si nada de eso, el formulario o `register_session`.
 
 Una conexión sin nombre solo puede usar `register_session`, `get_node_status` y `list_peers`; el resto devuelve
 `409 session_unnamed` (con `suggestedName`). Si el cliente declara `capabilities.elicitation` (form), al abrir su

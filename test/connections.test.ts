@@ -299,3 +299,113 @@ describe('chats con estado: nombre elegido por el usuario, entrega automática y
     await c.del();
   });
 });
+
+describe('reabrir un chat y varios chats en el mismo repo: sin preguntar el nombre', () => {
+  let b: Booted;
+  let ana: string;
+  let beto: string;
+  const auto = (instance: string, chat: string, suggest = 'repo') => ({ 'X-Session-Auto': '1', 'X-Session-Suggest': suggest, 'X-Session-Instance': instance, 'X-Session-Chat': chat });
+  const address = async (c: Chat) => (await c.call('get_node_status')).data.identity.address as string | undefined;
+  const chatStart = async (instance: string, headers: Record<string, string>) => {
+    const r = await fetch(`${b.base}/v1/chat-start`, { method: 'POST', headers: { Authorization: `Bearer ${ana}`, 'Content-Type': 'application/json', 'X-Session-Instance': instance, ...headers }, body: '{}' });
+    assert.equal(r.status, 200);
+    return ((await r.json()) as { result: { state: string; address: string | null; resumed: boolean } }).result;
+  };
+  const form = { name: 'claude-code', capabilities: { elicitation: {} } };
+  const asked = (c: Chat) => c.events.some((e) => e.method === 'elicitation/create');
+
+  before(async () => {
+    b = await boot({ ratePerMinute: 100_000, recentMs: 60_000, askNameDelayMs: 20, askNameDeferMs: 600 });
+    ana = b.agent('ana');
+    beto = b.agent('beto');
+  });
+  after(() => b.close());
+
+  it('dos chats en el mismo repo tienen buzón propio; al reabrir (otro proceso, misma conversación) cada uno recupera el suyo', async () => {
+    const a = await new Chat(b.base, ana, auto('p1', 'c1')).init();
+    const bb = await new Chat(b.base, ana, auto('p2', 'c2')).init();
+    assert.equal(await address(a), 'ana/repo');
+    assert.equal(await address(bb), 'ana/repo-2');
+    // El proceso del segundo chat termina sin DELETE (como Claude Code) y le escriben mientras tanto.
+    await tool(b.base, beto, 'emisor', 'message_peer', { peer: 'ana/repo-2', message: 'para el segundo chat' });
+    const again = await new Chat(b.base, ana, auto('p3', 'c2')).init();
+    assert.match(again.instructions, /Conectado como ana\/repo-2/, 'misma conversación: su nombre, no «repo-3»');
+    const inbox = await again.call('check_inbox');
+    assert.equal(inbox.data.messages[0].body, 'para el segundo chat');
+    // Un chat nuevo en el mismo repo toma el siguiente libre.
+    const nuevo = await new Chat(b.base, ana, auto('p4', 'c4')).init();
+    assert.equal(await address(nuevo), 'ana/repo-3');
+    for (const c of [a, bb, again, nuevo]) await c.del();
+  });
+
+  it('un nombre elegido a mano vuelve solo al reabrir la conversación, aunque el cliente no pida nombre automático', async () => {
+    const c = await new Chat(b.base, ana, { 'X-Session-Instance': 'p5', 'X-Session-Chat': 'c5' }).init();
+    await c.call('register_session', { name: 'mi-nombre' });
+    const again = await new Chat(b.base, ana, { 'X-Session-Instance': 'p6', 'X-Session-Chat': 'c5' }).init();
+    assert.equal(await address(again), 'ana/mi-nombre');
+    // otro agente con el mismo id de conversación no la recupera
+    const ajeno = await new Chat(b.base, beto, { 'X-Session-Instance': 'p6', 'X-Session-Chat': 'c5' }).init();
+    assert.equal((await ajeno.call('get_node_status')).data.identity.named, false);
+    for (const x of [c, again, ajeno]) await x.del();
+  });
+
+  it('hook SessionStart: antes de la conexión deja carpeta y conversación; después, reanudar otra conversación cambia de sesión', async () => {
+    const pista = await chatStart('p10', { 'X-Session-Chat': 'c10', 'X-Session-Suggest': 'web', 'X-Session-Auto': '1', 'X-Session-Tags': 'web' });
+    assert.equal(pista.state, 'waiting');
+    // El helper no supo la carpeta (difiere): vale la pista del hook.
+    const c = await new Chat(b.base, ana, { 'X-Session-Instance': 'p10', 'X-Session-Defer': '1', 'X-Session-Auto': '1' }).init();
+    const st = (await c.call('get_node_status')).data;
+    assert.equal(st.identity.address, 'ana/web');
+    assert.deepEqual(st.session.tags, ['web']);
+
+    const vieja = await new Chat(b.base, ana, { 'X-Session-Instance': 'p20', 'X-Session-Chat': 'c20' }).init();
+    await vieja.call('register_session', { name: 'antigua' });
+    assert.equal(await vieja.del(), 204);
+    // /resume dentro del mismo proceso: la conexión vuelve a la sesión de esa conversación
+    const r = await chatStart('p10', { 'X-Session-Chat': 'c20', 'X-Session-Auto': '1', 'X-Session-Suggest': 'web' });
+    assert.deepEqual(r, { state: 'named', address: 'ana/antigua', resumed: true });
+    assert.equal(await address(c), 'ana/antigua');
+    // /clear: conversación nueva sin historia → conserva la sesión; al reabrirla en otro proceso vuelve a ella
+    assert.equal((await chatStart('p10', { 'X-Session-Chat': 'c21' })).address, 'ana/antigua');
+    await c.del();
+    const otra = await new Chat(b.base, ana, { 'X-Session-Instance': 'p11', 'X-Session-Chat': 'c21' }).init();
+    assert.equal(await address(otra), 'ana/antigua');
+    await otra.del();
+  });
+
+  it('un nombre fijo (X-Session-Name) no cambia al reanudar otra conversación', async () => {
+    const c = await new Chat(b.base, ana, { 'X-Session-Instance': 'p40', 'X-Session-Name': 'fija' }).init();
+    const r = await chatStart('p40', { 'X-Session-Chat': 'c20' });
+    assert.equal(r.address, 'ana/fija');
+    assert.equal(r.resumed, false);
+    await c.del();
+  });
+
+  it('cliente que difiere: el formulario espera al hook; si el hook lo nombra, no se pregunta', async () => {
+    const c = new Chat(b.base, ana, { 'X-Session-Instance': 'p50', 'X-Session-Defer': '1', 'X-Session-Auto': '1' }, form);
+    await c.init();
+    await c.open();
+    await sleep(200);
+    assert.equal(asked(c), false, 'aún no: espera al hook');
+    assert.equal((await chatStart('p50', { 'X-Session-Chat': 'c50', 'X-Session-Suggest': 'api', 'X-Session-Auto': '1' })).address, 'ana/api');
+    await sleep(700);
+    assert.equal(asked(c), false, 'el hook lo nombró: sin formulario');
+    c.closeStream();
+    await c.del();
+  });
+
+  it('cliente que difiere y hook sin sugerencia: el formulario sale en cuanto habla el hook', async () => {
+    const c = new Chat(b.base, ana, { 'X-Session-Instance': 'p60', 'X-Session-Defer': '1' }, form);
+    await c.init();
+    await c.open();
+    await chatStart('p60', { 'X-Session-Chat': 'c60' });
+    await c.waitFor((e) => e.method === 'elicitation/create', 400);
+    c.closeStream();
+    await c.del();
+  });
+
+  it('chat-start sin X-Session-Instance → 400', async () => {
+    const r = await fetch(`${b.base}/v1/chat-start`, { method: 'POST', headers: { Authorization: `Bearer ${ana}` } });
+    assert.equal(r.status, 400);
+  });
+});

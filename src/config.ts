@@ -14,6 +14,10 @@ export interface Config {
   connectionKeepDays: number;
   /** Espera antes de pedir el nombre por formulario (un cliente que reconecta al arrancar no ve dos formularios). */
   askNameDelayMs: number;
+  /** Espera antes del formulario si el cliente no supo la carpeta del proyecto: su hook SessionStart suele nombrar el chat antes. */
+  askNameDeferMs: number;
+  /** Días que se recuerda qué sesión tuvo cada conversación del cliente (para recuperarla al reabrir el chat). */
+  chatKeepDays: number;
   /** Peticiones autenticadas por minuto y por clave. */
   ratePerMinute: number;
   /** Intentos fallidos de autenticación por minuto y por IP. */
@@ -89,6 +93,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, over: Partial<C
     maxConnectionsPerAgent: num(env.MAX_CONNECTIONS_PER_AGENT, 500),
     connectionKeepDays: num(env.CONNECTION_KEEP_DAYS, 14),
     askNameDelayMs: num(env.ASK_NAME_DELAY_MS, 1500),
+    askNameDeferMs: num(env.ASK_NAME_DEFER_MS, 8000),
+    chatKeepDays: num(env.CHAT_KEEP_DAYS, 90),
     ratePerMinute: num(env.RATE_LIMIT_PER_MINUTE, 240),
     authFailPerMinute: num(env.AUTH_FAIL_PER_MINUTE, 30),
     maxBodyBytes: num(env.MAX_BODY_BYTES, 1024 * 1024),

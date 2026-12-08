@@ -7,6 +7,8 @@
  */
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 
@@ -66,10 +68,86 @@ export function agentProcess(want) {
   return null;
 }
 
+/**
+ * Lo que Claude Code anota de su proceso en ~/.claude/sessions/<pid>.json: la conversación (`sessionId`, la misma al
+ * reabrirla con --resume o desde VS Code) y la carpeta del proyecto. El headersHelper de scope user corre desde
+ * ~/.claude, así que es la forma fiable de saber el repo. `waitMs`: espera a que Claude Code lo escriba al arrancar.
+ * Devuelve { chat, cwd } o null.
+ */
+export function claudeSession(proc, waitMs = 0) {
+  if (!proc?.pid || proc.kind !== 'cc') return null;
+  const file = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'sessions', `${proc.pid}.json`);
+  // Windows da la hora de arranque del proceso (yyyyMMddHHmmss, UTC): un archivo anterior es de otro proceso con el mismo pid.
+  const m = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/.exec(String(proc.created ?? ''));
+  const startedAt = m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : 0;
+  const until = Date.now() + waitMs;
+  for (;;) {
+    try {
+      const j = JSON.parse(readFileSync(file, 'utf8'));
+      const fresh = !startedAt || !j.startedAt || j.startedAt >= startedAt - 60_000;
+      if (fresh && (j.pid === undefined || j.pid === proc.pid)) {
+        const chat = typeof j.sessionId === 'string' ? j.sessionId.slice(0, 100) : '';
+        const cwd = typeof j.cwd === 'string' ? j.cwd : '';
+        if (chat || cwd) return { chat, cwd };
+      }
+    } catch {
+      /* aún no existe */
+    }
+    if (Date.now() >= until) return null;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+  }
+}
+
+/** ¿Sigue vivo el proceso de esta instancia (`cc-<pid>-…`)? Barato: sirve para no usar la de un proceso anterior. */
+export function instanceAlive(instance) {
+  const pid = Number(/^[a-z]+-(\d+)-/.exec(instance ?? '')?.[1]);
+  if (!pid) return true; // fijada a mano (INTERCOM_INSTANCE): no se comprueba
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
 /** Id estable del chat: el del proceso del cliente (o INTERCOM_INSTANCE si se fija a mano). */
 export function instanceOf(proc) {
   if (process.env.INTERCOM_INSTANCE) return process.env.INTERCOM_INSTANCE.slice(0, 100);
   return proc ? `${proc.kind}-${proc.pid}-${String(proc.created).replace(/\W+/g, '')}`.slice(0, 100) : null;
+}
+
+/**
+ * POST con JSON por node:http(s), sin keep-alive. No usa fetch a propósito: en Windows (Node 25) `fetch` seguido de
+ * `process.exit` aborta el proceso (assert de libuv) si el servidor cerró el socket, y los hooks salen así.
+ * Devuelve { status, body } (body null si no es JSON). Rechaza si no hay red o pasa el plazo.
+ */
+export function postJson(url, headers = {}, body = {}, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify(body);
+    const u = new URL(url);
+    const req = (u.protocol === 'https:' ? https : http).request(
+      u,
+      { method: 'POST', agent: false, timeout: timeoutMs, headers: { 'Content-Type': 'application/json', ...headers, 'Content-Length': Buffer.byteLength(data) } },
+      (res) => {
+        let s = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => (s += c));
+        res.on('end', () => {
+          let json = null;
+          try {
+            json = JSON.parse(s);
+          } catch {
+            /* no es JSON */
+          }
+          resolve({ status: res.statusCode ?? 0, body: json });
+        });
+        res.on('error', reject);
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.end(data);
+  });
 }
 
 /** URL del servidor: argumento, variable o lo que guardó el instalador en ~/.agentintercom/config.json. */

@@ -6,8 +6,9 @@ description: Use when the user asks to communicate or coordinate work with anoth
 ## Session name (first thing)
 
 Every chat is its own session with its own inbox. Normally it is named automatically after the repo (and the
-branch, if it is not the main one): check with `get_node_status`. If `identity.named` is false (or tools fail with
-`session_unnamed`), that name was taken by another open chat: ask the user how to name this session — offer
+branch, if it is not the main one), with `-2`, `-3`… when other chats in the same repo are open, and a reopened chat
+gets its previous name back: check with `get_node_status`. If `identity.named` is false (or tools fail with
+`session_unnamed`), the client could not name it: ask the user how to name this session — offer
 `suggestedName` — and call `register_session`. Never invent the name. Reusing an existing name resumes that inbox; if
 it fails with `session_in_use`, ask for another name (use `takeover: true` only if the user confirms the other chat
 is closed). Then describe the session with `set_session_info` (what it works on, tags such as the repo name).

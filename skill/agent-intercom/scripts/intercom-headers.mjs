@@ -15,30 +15,43 @@
  *   X-Session-Cwd       carpeta del proyecto (ayuda a que te encuentren con list_peers)
  *   X-Session-Harness   claude-code | codex | …
  *   X-Session-Instance  id del chat (proceso del cliente): reconexiones y hooks del mismo chat dan con su sesión
+ *   X-Session-Chat      id de la conversación (Claude Code: su session id). Al reabrirla (--resume, VS Code) el
+ *                       servidor le devuelve su sesión de antes: sin volver a preguntar el nombre
+ *   X-Session-Defer     1 si no se supo la carpeta del proyecto: el hook SessionStart la dirá (el formulario espera)
  *   X-Intercom-Channels 1/0: si este Claude Code se lanzó con el canal del intercom activo (entrega automática)
  *   X-Session-Name      SOLO si defines INTERCOM_SESSION: nombre fijo, sin formulario
  *
  * La llave solo va a la salida que lee el cliente (nunca a un log). INTERCOM_HELPER_NO_AUTH=1 no la incluye (si tu
  * configuración ya manda Authorization). Sin dependencias. Node ≥ 18.
  */
-import { agentProcess, ascii, gitInfo, instanceOf, intercomKey, slug } from './intercom-proc.mjs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { agentProcess, ascii, claudeSession, gitInfo, instanceOf, intercomKey, slug } from './intercom-proc.mjs';
 
 const env = process.env;
-const cwd = env.CLAUDE_PROJECT_DIR || process.cwd(); // los helpers de scope user pueden correr desde ~/.claude
 const proc = agentProcess();
+// El helper de scope user corre desde ~/.claude: la carpeta del proyecto y la conversación salen del registro que
+// Claude Code escribe de su proceso (se espera un poco al arrancar; con -p no lo escribe).
+const cc = claudeSession(proc, proc?.kind === 'cc' && !/\s(-p|--print)\b/.test(proc.cmd ?? '') ? 2500 : 0);
+const cwd = cc?.cwd || env.CLAUDE_PROJECT_DIR || process.cwd();
+const configDir = resolve(env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'));
+const unknownDir = !cc?.cwd && !env.CLAUDE_PROJECT_DIR && resolve(cwd).toLowerCase() === configDir.toLowerCase();
 const harness = env.INTERCOM_HARNESS || proc?.harness || (env.CLAUDE_CODE_MCP_SERVER_NAME ? 'claude-code' : '');
 
-const h = { 'X-Session-Cwd': ascii(cwd) };
+const h = unknownDir ? { 'X-Session-Defer': '1' } : { 'X-Session-Cwd': ascii(cwd) };
 if (env.INTERCOM_HELPER_NO_AUTH !== '1') {
   const key = intercomKey();
   if (key) h.Authorization = `Bearer ${key}`;
 }
 if (harness) h['X-Session-Harness'] = harness;
-const git = gitInfo(cwd);
-if (git.suggest) h['X-Session-Suggest'] = git.suggest;
 if (env.INTERCOM_ASK_NAME !== '1') h['X-Session-Auto'] = '1';
-if (git.tags.length) h['X-Session-Tags'] = git.tags.join(',');
-h['X-Session-Description'] = ascii([`repo ${git.repo}`, git.branch ? `rama ${git.branch}` : '', harness].filter(Boolean).join(' - '));
+if (!unknownDir) {
+  const git = gitInfo(cwd);
+  if (git.suggest) h['X-Session-Suggest'] = git.suggest;
+  if (git.tags.length) h['X-Session-Tags'] = git.tags.join(',');
+  h['X-Session-Description'] = ascii([`repo ${git.repo}`, git.branch ? `rama ${git.branch}` : '', harness].filter(Boolean).join(' - '));
+}
+if (cc?.chat) h['X-Session-Chat'] = ascii(cc.chat);
 if (env.INTERCOM_SESSION) h['X-Session-Name'] = slug(env.INTERCOM_SESSION);
 const instance = instanceOf(proc);
 if (instance) h['X-Session-Instance'] = instance;

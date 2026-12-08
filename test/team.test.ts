@@ -128,7 +128,7 @@ describe('equipo: política de entrada, freno de bucles, nombre automático y re
     assert.equal(r.status, 409);
   });
 
-  it('nombre automático: la sugerencia del cliente si está libre; si choca, queda sin nombre para preguntar', async () => {
+  it('nombre automático: la sugerencia del cliente si está libre; si choca, la primera «-N» libre, sin preguntar', async () => {
     const init = async (headers: Record<string, string>) => {
       const res = await fetch(`${b.base}/mcp`, {
         method: 'POST',
@@ -149,8 +149,10 @@ describe('equipo: política de entrada, freno de bucles, nombre automático y re
     assert.equal(first.identity.address, 'ana/sam-api-feat-login');
     assert.deepEqual(first.session.tags, ['sam-api', 'feat-login']);
     const second = await init(auto);
-    assert.equal(second.identity.named, false, 'el nombre está abierto en otro chat: se pregunta');
-    assert.equal(second.identity.suggestedName, 'sam-api-feat-login-2', 'propone uno libre');
+    assert.equal(second.identity.named, true, 'otro chat en el mismo repo y rama: se nombra solo con el siguiente libre');
+    assert.equal(second.identity.address, 'ana/sam-api-feat-login-2');
+    const third = await init(auto);
+    assert.equal(third.identity.address, 'ana/sam-api-feat-login-3');
     // Sin la cabecera, como antes: sin nombre
     const plain = await init({ 'X-Session-Suggest': 'otra-cosa' });
     assert.equal(plain.identity.named, false);

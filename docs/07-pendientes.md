@@ -61,6 +61,14 @@ documentación hechos; quedan los pasos de operador marcados **Falta**. Guía de
 - [ ] **Bucket para la copia externa** (BACKUP_GCS_URI en /etc/default/intercom-ops) y **canal de avisos** (ALERT_WEBHOOK_URL o NTFY_URL): hoy la copia cifrada queda en el mismo disco y los avisos solo en syslog.
 - [ ] Disco de la VM al 80 %: vigilar (el monitoreo avisa al 90 %).
 - [x] **Paridad de clientes** (2026-11-26): nombre automático y etiquetas en OpenCode, Antigravity y pi; turno humano en OpenCode (al escribir) y pi (los retenidos se añaden al mensaje del usuario); pi expone también tareas, `ask_user`, política y panel. Antigravity no tiene evento de «el usuario escribió»: su turno humano sigue siendo solo al abrir el chat. Probado con un servidor local (OpenCode y pi simulados, puente real); **falta probarlo dentro de OpenCode, pi y agy**.
+- [x] **Sin preguntar el nombre al reabrir y varios chats por repo** (2026-12-08): el `headersHelper` de scope user corría desde
+      `~/.claude`, así que todos los chats sugerían «claude» y chocaban (formulario cada vez). Ahora lee carpeta y
+      conversación de `~/.claude/sessions/<pid>.json` (`X-Session-Chat`); el servidor recuerda qué sesión tuvo cada
+      conversación (`chat_sessions`, migración 5) y la devuelve al reabrirla; si el nombre del repo está abierto en otro
+      chat, numera solo (`repo-2`…). El hook SessionStart llama a `/v1/chat-start` (cubre `/resume` dentro del chat y el
+      caso en que el helper no supo la carpeta: `X-Session-Defer`). Hooks y línea de estado usan `node:http` (con `fetch`
+      + `process.exit`, Node 25 en Windows abortaba el hook). **Falta:** desplegar el servidor en la VM y reinstalar los
+      scripts en cada PC (`install.mjs`); probar en VS Code que `--resume` mantiene el `sessionId` en el registro del proceso.
 - [ ] Retirar las llaves de compañeros guardadas en claro en la PC del operador (~/.agentintercom/equipo/) cuando cada uno se dé de alta con invitación.
 
 **Siguiente paso para el operador, en orden:** (1) Owner: `channelsEnabled`; (2) desplegar el hub nuevo con `PUBLIC_URL` y

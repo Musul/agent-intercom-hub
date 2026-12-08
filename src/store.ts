@@ -59,6 +59,8 @@ export interface ConnRow {
   capabilities: string;
   protocol: string;
   instance: string | null;
+  /** Id de la conversación en el cliente (X-Session-Chat): sobrevive a reabrir el chat en otro proceso. */
+  chat: string | null;
   suggest: string | null;
   cwd: string | null;
   harness: string | null;
@@ -69,6 +71,18 @@ export interface ConnRow {
   created_at: number;
   last_seen_at: number;
   closed_at: number | null;
+}
+
+/** Lo que el cliente sabe de su chat (cabeceras de `initialize` o del hook SessionStart). */
+export interface ChatHint {
+  /** Id de la conversación (X-Session-Chat). */
+  chat?: string | undefined;
+  cwd?: string | undefined;
+  suggest?: string | undefined;
+  description?: string | undefined;
+  tags?: string[] | undefined;
+  /** Nombrar solo el chat con la sugerencia (X-Session-Auto: 1). */
+  auto?: boolean | undefined;
 }
 
 /**
@@ -131,6 +145,8 @@ export class Hub {
   lastTouch = new Map<string, number>();
   /** Peticiones del servidor al cliente (elicitation/create) esperando respuesta: clave `<conexión>:<id>`. */
   pendingRequests = new Map<string, { resolve: (msg: Record<string, unknown>) => void; at: number }>();
+  /** Lo que dijo el hook SessionStart de un chat antes de que su conexión MCP llegara: clave `<agente>\n<instancia>`. */
+  chatHints = new Map<string, { hint: ChatHint; at: number }>();
   private reqSeq = 0;
   /** Subidas REST en curso (tope para no agotar la memoria con cuerpos grandes a la vez). */
   activeUploads = 0;

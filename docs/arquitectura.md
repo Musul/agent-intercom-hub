@@ -31,7 +31,9 @@ Agente (persona o sistema)        id: ana   nombre: "Ana Torres"
   Un nombre abierto en otro chat se rechaza (`session_in_use`); uno existente pero cerrado retoma su buzón.
 
 Con `X-Session-Name` (o una clave fijada) la conexión nace ya nombrada, como antes; `X-Session-Instance` (el id del
-chat en el cliente) hace que el mismo chat que reconecta recupere su nombre sin volver a preguntar. Las peticiones
+chat en el cliente) hace que el mismo chat que reconecta recupere su nombre sin volver a preguntar, y
+`X-Session-Chat` (la conversación: en Claude Code, su `session_id`) hace lo mismo cuando la conversación se reabre en
+otro proceso (`--resume`, VS Code al volver). La tabla `chat_sessions` recuerda qué sesión tuvo cada conversación. Las peticiones
 **sin estado** (REST, `curl`, clientes que no guardan `Mcp-Session-Id`) siguen resolviendo la sesión por cabecera y,
 sin ella, usan `default`, compartida por todas las conexiones sin nombre de esa clave.
 
@@ -180,7 +182,7 @@ cuota de **su dueño**, y nadie ve ya las sesiones de los demás en la app. Lo a
 | Freno de bucles | `policy.ts` (`pair_guard`) | Cuenta los mensajes directos entre cada par de sesiones; pasado `2 × LOOP_MAX_EXCHANGES` sin turno humano, los siguientes quedan retenidos y ambas reciben un aviso `system`. Se reinicia con silencio, turno humano o «Reanudar» |
 | Turno humano | `POST /v1/human-turn`, hooks | Los hooks de Claude Code/Codex/Antigravity lo llaman cuando el usuario escribe o abre el chat: reanuda pausas y entrega lo retenido. No es herramienta MCP |
 | Entrega | `store.ts` (`deliver`), vigilante, plugins | Canal, vigilante, OpenCode y pi solo empujan/avisan lo que tiene `wake = 1`; `presenceOf` solo cuenta esos para `sin_confirmar` |
-| Nombre automático | `conns.ts` (`X-Session-Auto`), `intercom-headers.mjs` | Repo + rama como nombre si está libre; si choca, formulario con `nombre-2`. Etiquetas (`X-Session-Tags`) y descripción automáticas |
+| Nombre automático | `conns.ts` (`X-Session-Auto`, `X-Session-Chat`, `/v1/chat-start`), `intercom-headers.mjs`, `intercom-hook.mjs` | Repo + rama como nombre; si otro chat lo tiene abierto, `nombre-2`, `-3`… sin preguntar (varios chats por repo). Una conversación reabierta recupera su sesión. El `headersHelper` lee la carpeta y la conversación de `~/.claude/sessions/<pid>.json` (corre desde `~/.claude`); el hook SessionStart lo confirma o corrige (`/resume` dentro del chat). Etiquetas y descripción automáticas |
 | Reparto de tareas | `tasks.ts` | Tareas con etiquetas; al quedar listas avisan (`kind:"task"`) a las sesiones con esas etiquetas; al completarse o devolverse, a la creadora |
 | Panel web | `web.ts`, `src/web/` | Sesiones, conversaciones, buzones propios, tareas, canales; contestar `ask_user` (ahora con `person`), política, reanudar. Cookie propia, CSP estricta, contenido siempre como texto |
 | Invitaciones | `invites.ts`, `/v1/join`, `install.mjs --join` | Enlace de un solo uso que el instalador canjea por una llave nueva guardada solo para el usuario; el `headersHelper` la lee en cada conexión |

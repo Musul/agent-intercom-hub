@@ -5,9 +5,13 @@
  * (`elicitation/create`) en cuanto el cliente abre su stream; si el cliente no tiene formularios, el agente
  * pregunta en el chat y llama a `register_session`. Con la cabecera X-Session-Name (o una clave fijada) la
  * conexión nace ya nombrada, como antes; con X-Session-Instance, el mismo chat que reconecta recupera su nombre.
+ *
+ * Sin preguntar en lo normal: con X-Session-Chat (la conversación del cliente, estable al reabrirla en otro proceso)
+ * un chat reanudado vuelve a su sesión; un chat nuevo toma la sugerencia (repo + rama) y, si otro chat la tiene
+ * abierta, la primera libre de «sugerencia-2» … «-9». Así caben varios chats en el mismo repo, cada uno con su buzón.
  */
 import { ensureSession, type SessionMeta } from './peers.ts';
-import { audit, labelOf, one, run, type AgentRow, type ConnRow, type Hub, type SessionRow } from './store.ts';
+import { audit, labelOf, one, run, type AgentRow, type ChatHint, type ConnRow, type Hub, type SessionRow } from './store.ts';
 import { newId, norm, parseJson, SESSION_NAME_RE, ToolError } from './util.ts';
 
 export interface InitInfo {
@@ -30,6 +34,10 @@ export interface ConnHeaders {
   auto?: boolean | undefined;
   /** Etiquetas sugeridas por el cliente (X-Session-Tags: repo, rama). */
   tags?: string[] | undefined;
+  /** Id de la conversación en el cliente (X-Session-Chat; en Claude Code, su session id). */
+  chat?: string | undefined;
+  /** El cliente no supo la carpeta del proyecto (X-Session-Defer: 1): se espera a su hook antes del formulario. */
+  defer?: boolean | undefined;
 }
 
 const TOUCH_EVERY_MS = 5000;
@@ -63,15 +71,19 @@ export function suggestionOf(conn: ConnRow): string {
 }
 
 /** Alta de una conexión al recibir `initialize`. Si trae nombre (cabecera, clave fijada o mismo chat) nace nombrada. */
-export function createConnection(hub: Hub, agent: AgentRow, keyId: string, init: InitInfo, h: ConnHeaders, now: number): ConnRow {
+export function createConnection(hub: Hub, agent: AgentRow, keyId: string, init: InitInfo, headers: ConnHeaders, now: number): ConnRow {
   const id = newId('con');
+  // Si el hook SessionStart de este chat llegó antes, completa lo que el cliente no supo (y manda, si el cliente difirió).
+  const hint = headers.instance ? takeHint(hub, agent.id, headers.instance, now) : undefined;
+  const h: ConnHeaders = !hint ? headers : headers.defer ? fill({ ...headers, ...defined(hint) }, headers) : fill({ ...headers }, hint);
+  const deferred = !!headers.defer && !hint;
   run(
     hub.db,
-    `INSERT INTO connections (id, agent_id, key_id, client_name, client_version, capabilities, protocol, instance, suggest, cwd, harness, channels, created_at, last_seen_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO connections (id, agent_id, key_id, client_name, client_version, capabilities, protocol, instance, chat, suggest, cwd, harness, channels, naming, created_at, last_seen_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, agent.id, keyId, init.clientName.slice(0, 80), init.clientVersion.slice(0, 40), JSON.stringify(init.capabilities ?? {}).slice(0, 4000),
-    init.protocol.slice(0, 20), h.instance?.slice(0, 100) ?? null, h.suggest?.slice(0, 48) ?? null, h.cwd?.slice(0, 200) ?? null,
-    h.harness?.slice(0, 40) ?? null, h.channels ?? null, now, now,
+    init.protocol.slice(0, 20), h.instance?.slice(0, 100) ?? null, h.chat?.slice(0, 100) || null, h.suggest?.slice(0, 48) ?? null, h.cwd?.slice(0, 200) ?? null,
+    h.harness?.slice(0, 40) ?? null, h.channels ?? null, deferred ? 'deferred' : 'pending', now, now,
   );
   // Tope por agente: se borran las conexiones más viejas (un cliente que reconecta sin parar no llena la base).
   run(
@@ -82,7 +94,11 @@ export function createConnection(hub: Hub, agent: AgentRow, keyId: string, init:
   let conn = connById(hub, id)!;
   const meta: SessionMeta = { description: h.description, harness: h.harness, cwd: h.cwd, tags: h.tags };
   const fixed = h.pinned ?? h.name;
-  if (fixed) return bindConnection(hub, conn, agent, fixed, meta, { takeover: true }).conn;
+  if (fixed) {
+    conn = bindConnection(hub, conn, agent, fixed, meta, { takeover: true }).conn;
+    run(hub.db, `UPDATE connections SET naming = 'fixed' WHERE id = ?`, conn.id); // nombre fijo: reanudar otra conversación no lo cambia
+    return connById(hub, conn.id)!;
+  }
   if (h.instance) {
     // El mismo chat que vuelve (reconexión, --resume): recupera su sesión y se cierran sus conexiones anteriores.
     const prev = one<{ session_id: string }>(
@@ -96,19 +112,122 @@ export function createConnection(hub: Hub, agent: AgentRow, keyId: string, init:
     }
     if (s) conn = bindConnection(hub, conn, agent, s.name, meta, { takeover: true }).conn;
   }
-  // Nombre automático: la sugerencia del cliente (carpeta + rama) si nadie la tiene abierta; si choca, se pregunta.
-  if (!conn.session_id && h.auto && hub.cfg.autoName) {
-    const suggest = suggestionOf(conn);
-    if (suggest) {
-      try {
-        conn = bindConnection(hub, conn, agent, suggest, meta).conn;
-        audit(hub, agent.id, conn.session_id, 'session_auto_named', suggest);
-      } catch (e) {
-        if (!(e instanceof ToolError)) throw e; // session_in_use: se le pedirá otro nombre con el formulario
-      }
-    }
-  }
+  // La misma conversación reabierta en otro proceso (--resume, VS Code al volver): su sesión de antes, si está libre.
+  if (!conn.session_id) conn = resumeChat(hub, conn, agent, meta) ?? conn;
+  // Nombre automático: la sugerencia del cliente (carpeta + rama) o, si otro chat la tiene abierta, «-2», «-3»…
+  if (!conn.session_id && h.auto && hub.cfg.autoName) conn = autoName(hub, conn, agent, meta) ?? conn;
   return conn;
+}
+
+/** Copia en `a` los campos de `b` que `a` no tiene. */
+function fill<T extends object>(a: T, b: Partial<T>): T {
+  const t = a as Record<string, unknown>;
+  for (const [k, v] of Object.entries(b)) if (v !== undefined && t[k] === undefined) t[k] = v;
+  return a;
+}
+const defined = <T extends object>(o: T): Partial<T> => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Partial<T>;
+
+/** La sesión que tuvo esta conversación (X-Session-Chat) la última vez, si sigue viva. */
+function sessionOfChat(hub: Hub, agentId: string, chat: string | null): SessionRow | undefined {
+  if (!chat) return undefined;
+  const row = one<{ session_id: string }>(hub.db, 'SELECT session_id FROM chat_sessions WHERE agent_id = ? AND chat = ?', agentId, chat);
+  return row ? liveSession(hub, row.session_id) : undefined;
+}
+
+/** Devuelve la conexión a la sesión que tuvo su conversación, si ningún otro chat la tiene abierta. */
+function resumeChat(hub: Hub, conn: ConnRow, agent: AgentRow, meta: SessionMeta): ConnRow | undefined {
+  const s = sessionOfChat(hub, agent.id, conn.chat);
+  if (!s || s.id === conn.session_id) return undefined;
+  try {
+    const bound = bindConnection(hub, conn, agent, s.name, meta).conn;
+    audit(hub, agent.id, s.id, 'session_resumed', `${conn.id} chat ${conn.chat}`);
+    return bound;
+  } catch (e) {
+    if (!(e instanceof ToolError)) throw e;
+    return undefined; // otro chat la abrió entretanto: se nombra como uno nuevo
+  }
+}
+
+/** Nombra la conexión con su sugerencia o, si otro chat la tiene abierta, con la primera «-N» libre. */
+function autoName(hub: Hub, conn: ConnRow, agent: AgentRow, meta: SessionMeta): ConnRow | undefined {
+  const free = freeSuggestion(hub, conn);
+  if (!free.name) return undefined; // sin sugerencia o con todas ocupadas: se pregunta
+  try {
+    const bound = bindConnection(hub, conn, agent, free.name, meta).conn;
+    audit(hub, agent.id, bound.session_id, 'session_auto_named', free.busy ? `${free.name} (${free.busy} abierta en otro chat)` : free.name);
+    return bound;
+  } catch (e) {
+    if (!(e instanceof ToolError)) throw e;
+    return undefined;
+  }
+}
+
+/** Anota qué sesión tiene la conversación de esta conexión, para recuperarla al reabrir el chat. */
+function rememberChat(hub: Hub, conn: ConnRow, now: number): void {
+  if (!conn.chat || !conn.session_id) return;
+  run(
+    hub.db,
+    `INSERT INTO chat_sessions (agent_id, chat, session_id, updated_at) VALUES (?,?,?,?)
+     ON CONFLICT (agent_id, chat) DO UPDATE SET session_id = excluded.session_id, updated_at = excluded.updated_at`,
+    conn.agent_id, conn.chat, conn.session_id, now,
+  );
+}
+
+const HINT_TTL_MS = 120_000;
+const HINT_MAX = 1000;
+const hintKey = (agentId: string, instance: string) => `${agentId}\n${instance.slice(0, 100)}`;
+
+function takeHint(hub: Hub, agentId: string, instance: string, now: number): ChatHint | undefined {
+  const k = hintKey(agentId, instance);
+  const h = hub.chatHints.get(k);
+  hub.chatHints.delete(k);
+  return h && now - h.at <= HINT_TTL_MS ? h.hint : undefined;
+}
+
+/**
+ * Hook SessionStart: «este proceso (X-Session-Instance) tiene ahora la conversación `chat` y trabaja en `cwd`».
+ * - Si su conexión MCP aún no llegó, se guarda (2 min) y la usa al conectar.
+ * - Si la conversación cambió (se reanudó otra en el mismo proceso, o se supo tarde), la conexión vuelve a la sesión
+ *   que tuvo esa conversación, si está libre. Un nombre fijo (X-Session-Name, clave fijada) no se toca.
+ * - Si sigue sin nombre, se nombra sola con la sugerencia, como en `initialize`.
+ */
+export function chatStart(hub: Hub, agent: AgentRow, instance: string, hint: ChatHint, now = Date.now()): { state: 'waiting' | 'named' | 'unnamed'; address: string | null; resumed: boolean } {
+  const found = one<ConnRow>(
+    hub.db,
+    'SELECT * FROM connections WHERE agent_id = ? AND instance = ? AND closed_at IS NULL ORDER BY last_seen_at DESC LIMIT 1',
+    agent.id, instance.slice(0, 100),
+  );
+  if (!found) {
+    if (hub.chatHints.size >= HINT_MAX) {
+      for (const [k, v] of hub.chatHints) if (now - v.at > HINT_TTL_MS) hub.chatHints.delete(k);
+      if (hub.chatHints.size >= HINT_MAX) hub.chatHints.delete(hub.chatHints.keys().next().value!);
+    }
+    hub.chatHints.set(hintKey(agent.id, instance), { hint, at: now });
+    return { state: 'waiting', address: null, resumed: false };
+  }
+  const chat = hint.chat?.slice(0, 100) || null;
+  const changed = !!chat && chat !== found.chat;
+  run(
+    hub.db,
+    'UPDATE connections SET chat = COALESCE(?, chat), cwd = COALESCE(?, cwd), suggest = COALESCE(?, suggest), last_seen_at = ? WHERE id = ?',
+    chat, hint.cwd?.slice(0, 200) || null, hint.suggest?.slice(0, 48) || null, now, found.id,
+  );
+  let conn = connById(hub, found.id)!;
+  const meta: SessionMeta = { description: hint.description, harness: conn.harness ?? undefined, cwd: conn.cwd ?? undefined, tags: hint.tags };
+  let resumed = false;
+  if (changed && conn.naming !== 'fixed') {
+    const r = resumeChat(hub, conn, agent, meta);
+    if (r) [conn, resumed] = [r, true];
+  }
+  if (!conn.session_id && hint.auto && hub.cfg.autoName) conn = autoName(hub, conn, agent, meta) ?? conn;
+  if (conn.session_id) {
+    rememberChat(hub, conn, now); // una conversación nueva en el mismo chat (p. ej. tras /clear) conserva su sesión
+  } else if (conn.naming === 'deferred') {
+    run(hub.db, `UPDATE connections SET naming = 'pending' WHERE id = ?`, conn.id);
+    askName(hub, conn.id); // nadie pudo nombrarlo: el formulario, ya
+  }
+  const s = conn.session_id ? liveSession(hub, conn.session_id) : undefined;
+  return { state: s ? 'named' : 'unnamed', address: s ? labelOf(s) : null, resumed };
 }
 
 /** La sugerencia si está libre; si otro chat la tiene abierta, la primera libre de «sugerencia-2» … «-9». */
@@ -146,13 +265,19 @@ export function closeConnection(hub: Hub, id: string, now = Date.now()): void {
   hub.endConnStreams(id);
 }
 
-/** ¿Hay OTRO chat abierto usando esta sesión? (no cuenta el mismo chat reconectando ni los vigilantes) */
+/**
+ * ¿Hay OTRO chat abierto usando esta sesión? No cuentan el mismo chat reconectando (misma instancia), la misma
+ * conversación reabierta en otro proceso (mismo X-Session-Chat) ni los vigilantes.
+ */
 function sessionBusy(hub: Hub, sessionId: string, conn: ConnRow, now: number): boolean {
   const others = hub.db
-    .prepare('SELECT id, instance, last_seen_at FROM connections WHERE session_id = ? AND id <> ? AND closed_at IS NULL')
-    .all(sessionId, conn.id) as { id: string; instance: string | null; last_seen_at: number }[];
+    .prepare('SELECT id, instance, chat, last_seen_at FROM connections WHERE session_id = ? AND id <> ? AND closed_at IS NULL')
+    .all(sessionId, conn.id) as { id: string; instance: string | null; chat: string | null; last_seen_at: number }[];
   return others.some(
-    (o) => !(o.instance && o.instance === conn.instance) && ((hub.connStreams.get(o.id)?.size ?? 0) > 0 || now - o.last_seen_at <= hub.cfg.recentMs),
+    (o) =>
+      !(o.instance && o.instance === conn.instance) &&
+      !(o.chat && o.chat === conn.chat) &&
+      ((hub.connStreams.get(o.id)?.size ?? 0) > 0 || now - o.last_seen_at <= hub.cfg.recentMs),
   );
 }
 
@@ -179,7 +304,9 @@ export function bindConnection(
   }
   const session = ensureSession(hub, agent, name, meta, now);
   const from = conn.session_id;
-  run(hub.db, `UPDATE connections SET session_id = ?, naming = 'named', last_seen_at = ? WHERE id = ?`, session.id, now, conn.id);
+  // Un nombre fijo (X-Session-Name, clave fijada) sigue fijo aunque se renombre con register_session.
+  run(hub.db, `UPDATE connections SET session_id = ?, naming = CASE naming WHEN 'fixed' THEN 'fixed' ELSE 'named' END, last_seen_at = ? WHERE id = ?`, session.id, now, conn.id);
+  rememberChat(hub, { ...conn, session_id: session.id }, now);
   hub.rebindStreams(conn.id, from, session.id);
   if (from !== session.id) audit(hub, agent.id, session.id, 'session_bound', `${conn.id} -> ${labelOf(session)}`);
   hub.deliver(session.id);
@@ -243,8 +370,9 @@ export function askName(hub: Hub, connId: string, attempt = 1, note = ''): void 
   });
 }
 
-/** Limpieza: conexiones cerradas o inactivas hace más de `connectionKeepDays`. */
+/** Limpieza: conexiones cerradas o inactivas hace más de `connectionKeepDays`; conversaciones sin uso en `chatKeepDays`. */
 export function purgeConnections(hub: Hub, now = Date.now()): number {
+  run(hub.db, 'DELETE FROM chat_sessions WHERE updated_at < ?', now - hub.cfg.chatKeepDays * 86_400_000);
   const cutoff = now - hub.cfg.connectionKeepDays * 86_400_000;
   return Number(run(hub.db, 'DELETE FROM connections WHERE last_seen_at < ? OR (closed_at IS NOT NULL AND closed_at < ?)', cutoff, cutoff).changes);
 }
