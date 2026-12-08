@@ -176,7 +176,7 @@ if (client === 'claude') {
   const alias = values['no-alias'] ? null : installAlias(values.alias ?? 'claude-ic', `claude --dangerously-load-development-channels server:${server}`);
   console.log([
     '',
-    'Abre un chat NUEVO: tomará como nombre de sesión tu repo (y la rama si no es la principal); solo te pregunta si ese nombre ya está abierto en otro chat.',
+    'Abre un chat NUEVO: tomará como nombre de sesión tu repo (y la rama si no es la principal); si ya hay otro chat abierto en ese repo, repo-2, repo-3… Al reabrir una conversación recupera su nombre.',
     `Para recibir los mensajes al instante (online) abre Claude Code con el canal: ${alias ? `${alias}  (abre una terminal nueva para que exista)` : `claude --dangerously-load-development-channels server:${server}`}`,
     'En plan Team/Enterprise un Owner debe activar channelsEnabled en las managed settings; sin eso el vigilante hace de respaldo en la terminal.',
     ideLive ? 'VS Code: modo en vivo activado (el agente mantiene un vigilante; cuesta una llamada por turno).' : 'VS Code: recibes al terminar cada turno y cuando escribes (sin coste extra). Para recibir al instante: --ide-live.',
