@@ -67,8 +67,9 @@ documentación hechos; quedan los pasos de operador marcados **Falta**. Guía de
       conversación (`chat_sessions`, migración 5) y la devuelve al reabrirla; si el nombre del repo está abierto en otro
       chat, numera solo (`repo-2`…). El hook SessionStart llama a `/v1/chat-start` (cubre `/resume` dentro del chat y el
       caso en que el helper no supo la carpeta: `X-Session-Defer`). Hooks y línea de estado usan `node:http` (con `fetch`
-      + `process.exit`, Node 25 en Windows abortaba el hook). **Falta:** desplegar el servidor en la VM y reinstalar los
-      scripts en cada PC (`install.mjs`); probar en VS Code que `--resume` mantiene el `sessionId` en el registro del proceso.
+      + `process.exit`, Node 25 en Windows abortaba el hook). Desplegado en la VM el 2026-12-08 (esquema 5, copia
+      previa `data/pre-deploy-20261208-095104.db`) e instalado en la PC del operador. **Falta:** reinstalar los scripts en las
+      PC del equipo (`install.mjs`); probar en VS Code que `--resume` mantiene el `sessionId` en el registro del proceso.
 - [ ] Retirar las llaves de compañeros guardadas en claro en la PC del operador (~/.agentintercom/equipo/) cuando cada uno se dé de alta con invitación.
 
 **Siguiente paso para el operador, en orden:** (1) Owner: `channelsEnabled`; (2) desplegar el hub nuevo con `PUBLIC_URL` y
