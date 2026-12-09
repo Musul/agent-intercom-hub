@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { hashKey } from './keys.ts';
 import { handleRpc, SUPPORTED } from './mcp.ts';
 import { fetchAttachment, storeAttachment } from './files.ts';
-import { askName, chatStart, closeConnection, createConnection, getConnection, isClaudeCode, touchConnection } from './conns.ts';
+import { askName, chatStart, closeConnection, createConnection, getConnection, isClaudeCode, nameFromRoots, touchConnection } from './conns.ts';
 import { ensureSession, type SessionMeta } from './peers.ts';
 import { takeHeld } from './inbox.ts';
 import { humanTurn } from './policy.ts';
@@ -338,7 +338,11 @@ function openStream(hub: Hub, ctx: Ctx, req: IncomingMessage, res: ServerRespons
   else if (ctx.conn) {
     const id = ctx.conn.id;
     // Si el cliente no supo la carpeta, su hook SessionStart suele nombrar el chat enseguida: se le da más margen.
-    setTimeout(() => askName(hub, id), ctx.conn.naming === 'deferred' ? hub.cfg.askNameDeferMs : hub.cfg.askNameDelayMs).unref();
+    const ask = () => setTimeout(() => askName(hub, id), ctx.conn!.naming === 'deferred' ? hub.cfg.askNameDeferMs : hub.cfg.askNameDelayMs).unref();
+    // Sin sugerencia (cliente sin headersHelper): primero se le pide su carpeta de trabajo; el formulario, solo si no basta.
+    const roots = nameFromRoots(hub, id);
+    if (roots) void roots.catch(() => {}).finally(ask);
+    else ask();
   }
 }
 

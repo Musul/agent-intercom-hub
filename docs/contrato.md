@@ -43,7 +43,13 @@ Una clave **fijada** a una sesión ignora la ausencia del header y rechaza (`400
 
 Orden al conectar un chat sin `X-Session-Name`: (1) misma instancia que reconecta → su sesión; (2) misma conversación
 (`X-Session-Chat`) → la sesión que tuvo, si está libre; (3) con `X-Session-Auto` → la sugerencia o `-2` … `-9`;
-(4) si nada de eso, el formulario o `register_session`.
+(4) sin sugerencia (cliente sin `headersHelper`) y con la capacidad `roots`: al abrir el stream el servidor pide
+`roots/list` y nombra el chat con su carpeta, igual que (3); (5) si nada de eso, el formulario o `register_session`.
+Un nombre está «abierto en otro chat» si esa conexión tiene un stream abierto o hizo una petición hace menos de
+`PRESENCE_RECENT_SECONDS`, salvo que su stream se cerrara después de su última petición (chat cerrado).
+
+Claude Code o Codex sin `X-Session-Instance` (configurado a mano, sin el instalador) reciben en las `instructions` y
+en los `warnings` de `get_node_status` un aviso para que el agente le recomiende a su usuario `install.mjs`.
 
 Una conexión sin nombre solo puede usar `register_session`, `get_node_status` y `list_peers`; el resto devuelve
 `409 session_unnamed` (con `suggestedName`). Si el cliente declara `capabilities.elicitation` (form), al abrir su

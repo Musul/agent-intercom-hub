@@ -33,7 +33,9 @@ Agente (persona o sistema)        id: ana   nombre: "Ana Torres"
 Con `X-Session-Name` (o una clave fijada) la conexión nace ya nombrada, como antes; `X-Session-Instance` (el id del
 chat en el cliente) hace que el mismo chat que reconecta recupere su nombre sin volver a preguntar, y
 `X-Session-Chat` (la conversación: en Claude Code, su `session_id`) hace lo mismo cuando la conversación se reabre en
-otro proceso (`--resume`, VS Code al volver). La tabla `chat_sessions` recuerda qué sesión tuvo cada conversación. Las peticiones
+otro proceso (`--resume`, VS Code al volver). La tabla `chat_sessions` recuerda qué sesión tuvo cada conversación. Un cliente
+sin el instalador no manda nada de eso: el servidor le pide su carpeta (`roots/list`), nombra el chat con ella y le
+pide al agente que recomiende el instalador. Las peticiones
 **sin estado** (REST, `curl`, clientes que no guardan `Mcp-Session-Id`) siguen resolviendo la sesión por cabecera y,
 sin ella, usan `default`, compartida por todas las conexiones sin nombre de esa clave.
 

@@ -63,6 +63,26 @@ export function canElicit(conn: ConnRow): boolean {
 /** El cliente es Claude Code (el único que hoy entrega `notifications/claude/channel` al modelo). */
 export const isClaudeCode = (conn: ConnRow): boolean => /claude[-_ ]?code/i.test(conn.client_name) || conn.harness === 'claude-code';
 
+/**
+ * Claude Code o Codex conectado SIN el headersHelper del instalador (configurado a mano, solo con la llave): no manda
+ * X-Session-Instance. Una clave fijada a una sesión es una elección deliberada: no se avisa.
+ */
+export function missingInstaller(conn: ConnRow | undefined, pinned?: string | null): conn is ConnRow {
+  return !!conn && !conn.instance && !pinned && (isClaudeCode(conn) || /codex/i.test(conn.client_name));
+}
+
+/** Aviso para que el agente se lo diga a su usuario: cómo instalar bien el cliente. */
+export function installerAdvice(hub: Hub, conn: ConnRow, origin?: string | null): string {
+  const url = hub.cfg.publicUrl || origin || '<url del servidor>';
+  const client = /codex/i.test(conn.client_name) ? 'codex' : 'claude';
+  return (
+    'AVISO PARA TU USUARIO (díselo una vez, en tu primera respuesta): este cliente está conectado a Agent Intercom sin su instalador ' +
+    '(configurado a mano, solo con la llave). Por eso no manda el id del chat ni la carpeta: al reabrir una conversación puede no recuperar su sesión y su buzón, ' +
+    'y no recibe los mensajes por hooks. Recomiéndale ejecutar una vez en su PC, desde la copia del repo de Agent Intercom: ' +
+    `node skill/agent-intercom/scripts/install.mjs --client ${client} --url ${url} (o con --join y una invitación) y abrir un chat nuevo.`
+  );
+}
+
 /** Nombre sugerido para el formulario: el que mandó el cliente o, si no, la carpeta del proyecto. */
 export function suggestionOf(conn: ConnRow): string {
   const raw = conn.suggest ?? (conn.cwd ? conn.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? '' : '');
@@ -263,6 +283,7 @@ export function touchConnection(hub: Hub, conn: ConnRow, now: number): void {
 export function closeConnection(hub: Hub, id: string, now = Date.now()): void {
   run(hub.db, 'UPDATE connections SET closed_at = ? WHERE id = ? AND closed_at IS NULL', now, id);
   hub.endConnStreams(id);
+  hub.streamEnded.delete(id);
 }
 
 /**
@@ -273,12 +294,64 @@ function sessionBusy(hub: Hub, sessionId: string, conn: ConnRow, now: number): b
   const others = hub.db
     .prepare('SELECT id, instance, chat, last_seen_at FROM connections WHERE session_id = ? AND id <> ? AND closed_at IS NULL')
     .all(sessionId, conn.id) as { id: string; instance: string | null; chat: string | null; last_seen_at: number }[];
-  return others.some(
-    (o) =>
-      !(o.instance && o.instance === conn.instance) &&
-      !(o.chat && o.chat === conn.chat) &&
-      ((hub.connStreams.get(o.id)?.size ?? 0) > 0 || now - o.last_seen_at <= hub.cfg.recentMs),
-  );
+  return others.some((o) => {
+    if (o.instance && o.instance === conn.instance) return false;
+    if (o.chat && o.chat === conn.chat) return false;
+    if ((hub.connStreams.get(o.id)?.size ?? 0) > 0) return true;
+    // Su stream se cerró después de su última petición: ese chat se cerró (Claude Code no manda DELETE).
+    const ended = hub.streamEnded.get(o.id);
+    if (ended !== undefined && ended >= o.last_seen_at) return false;
+    return now - o.last_seen_at <= hub.cfg.recentMs;
+  });
+}
+
+/** El cliente puede decir sus carpetas de trabajo (capacidad MCP `roots`; Claude Code la declara). */
+export function canListRoots(conn: ConnRow): boolean {
+  const r = parseJson<Record<string, unknown>>(conn.capabilities, {}).roots;
+  return !!r && typeof r === 'object';
+}
+
+/** Ruta de un `file://` (Windows o POSIX), o '' si no lo es. */
+function pathOfUri(uri: unknown): string {
+  if (typeof uri !== 'string') return '';
+  try {
+    const u = new URL(uri);
+    if (u.protocol !== 'file:') return '';
+    const p = decodeURIComponent(u.pathname);
+    return /^\/[a-zA-Z]:[\\/]/.test(p) ? p.slice(1) : p;
+  } catch {
+    return '';
+  }
+}
+
+const ROOTS_TIMEOUT_MS = 5000;
+
+/**
+ * Respaldo para clientes sin el headersHelper (configurados a mano, solo con la llave): pide al cliente su carpeta
+ * de trabajo (`roots/list`) y nombra el chat con ella como en el nombre automático (o «-2», «-3»… si está abierta).
+ * Sin id de conversación no distingue un chat reabierto de uno nuevo, pero un chat cerrado deja su nombre libre:
+ * al volver a abrir en el mismo repo se recupera el mismo buzón. null si no aplica (ya nombrado, con sugerencia o sin
+ * `roots`); la promesa termina siempre (con o sin respuesta del cliente).
+ */
+export function nameFromRoots(hub: Hub, connId: string): Promise<void> | null {
+  const conn = connById(hub, connId);
+  if (!conn || conn.closed_at !== null || conn.session_id || conn.suggest || !hub.cfg.autoName || !canListRoots(conn)) return null;
+  const p = hub.request(conn.id, 'roots/list', {});
+  if (!p) return null;
+  const timeout = new Promise<null>((r) => setTimeout(() => r(null), ROOTS_TIMEOUT_MS).unref());
+  return Promise.race([p, timeout]).then((msg) => {
+    const roots = (msg?.result as { roots?: Array<{ uri?: unknown }> } | undefined)?.roots;
+    const dir = Array.isArray(roots) ? pathOfUri(roots[0]?.uri) : '';
+    const folder = slugName(dir.split(/[\\/]/).filter(Boolean).at(-1) ?? '');
+    if (!dir || !SESSION_NAME_RE.test(folder)) return;
+    run(hub.db, 'UPDATE connections SET cwd = COALESCE(cwd, ?), suggest = COALESCE(suggest, ?) WHERE id = ?', dir.slice(0, 200), folder, conn.id);
+    const fresh = connById(hub, conn.id);
+    if (!fresh || fresh.closed_at !== null || fresh.session_id) return;
+    const agent = one<AgentRow>(hub.db, 'SELECT * FROM agents WHERE id = ? AND disabled_at IS NULL', fresh.agent_id);
+    if (!agent) return;
+    const harness = fresh.harness ?? (isClaudeCode(fresh) ? 'claude-code' : undefined);
+    autoName(hub, fresh, agent, { cwd: dir.slice(0, 200), harness, tags: [folder.slice(0, 24)], description: [`repo ${folder}`, harness].filter(Boolean).join(' - ') });
+  });
 }
 
 /**
@@ -373,6 +446,7 @@ export function askName(hub: Hub, connId: string, attempt = 1, note = ''): void 
 /** Limpieza: conexiones cerradas o inactivas hace más de `connectionKeepDays`; conversaciones sin uso en `chatKeepDays`. */
 export function purgeConnections(hub: Hub, now = Date.now()): number {
   run(hub.db, 'DELETE FROM chat_sessions WHERE updated_at < ?', now - hub.cfg.chatKeepDays * 86_400_000);
+  for (const [id, at] of hub.streamEnded) if (now - at > 86_400_000) hub.streamEnded.delete(id);
   const cutoff = now - hub.cfg.connectionKeepDays * 86_400_000;
   return Number(run(hub.db, 'DELETE FROM connections WHERE last_seen_at < ? OR (closed_at IS NOT NULL AND closed_at < ?)', cutoff, cutoff).changes);
 }

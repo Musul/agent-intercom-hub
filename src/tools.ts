@@ -2,7 +2,7 @@ import { createChannel, listChannels, postChannel, readChannel, subscribeChannel
 import { askUser, listAttachments, readAttachment, uploadAttachment } from './files.ts';
 import { acknowledge, checkInbox, receipt, sendMessage, type SendArgs } from './inbox.ts';
 import { createOutputStream, listOutputStreams, publishOutput, readOutput } from './outputs.ts';
-import { bindConnection, freeSuggestion, isClaudeCode } from './conns.ts';
+import { bindConnection, freeSuggestion, installerAdvice, isClaudeCode, missingInstaller } from './conns.ts';
 import { listPeers, sessionView, type ListPeersArgs } from './peers.ts';
 import { pausedPairs, policyView, setPolicy } from './policy.ts';
 import { createWebLink } from './web.ts';
@@ -41,13 +41,15 @@ export const TOOLS: Tool[] = [
       const connection = ctx.conn
         ? { id: ctx.conn.id, client: `${ctx.conn.client_name} ${ctx.conn.client_version}`.trim(), naming: ctx.conn.naming, automaticDelivery: ctx.conn.channels === 0 ? false : isClaudeCode(ctx.conn) ? 'channel' : false }
         : null;
+      // Cliente sin instalador: el agente se lo recomienda a su usuario.
+      const setup = missingInstaller(ctx.conn, ctx.pinned) ? [installerAdvice(ctx.hub, ctx.conn, ctx.origin)] : [];
       if (ctx.pending) {
         const suggest = ctx.conn ? freeSuggestion(ctx.hub, ctx.conn).name : '';
         return {
           identity: { scopeId: ctx.hub.cfg.scope, agentId: ctx.agent.id, named: false, suggestedName: suggest || null },
           agent,
           connection,
-          warnings: [`Este chat aún no tiene nombre de sesión. Pregunta al usuario cómo quiere llamarla${suggest ? ` (sugerencia: «${suggest}»)` : ''} y llama a register_session.`],
+          warnings: [`Este chat aún no tiene nombre de sesión. Pregunta al usuario cómo quiere llamarla${suggest ? ` (sugerencia: «${suggest}»)` : ''} y llama a register_session.`, ...setup],
         };
       }
       const pending = one<{ n: number }>(ctx.hub.db, `SELECT COUNT(*) AS n FROM messages WHERE to_session = ? AND state IN ('queued','delivered')`, ctx.session.id)!.n;
@@ -61,7 +63,7 @@ export const TOOLS: Tool[] = [
         // Quién puede despertar esta sesión y cuántas veces (lo decide su usuario con set_inbound_policy).
         inboundPolicy: policyView(ctx.hub, ctx.session, ctx.now),
         pausedConversations: pausedPairs(ctx.hub, ctx.session.id),
-        warnings: ctx.warnings,
+        warnings: [...ctx.warnings, ...setup],
       };
     },
   },

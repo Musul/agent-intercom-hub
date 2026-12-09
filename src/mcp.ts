@@ -1,4 +1,4 @@
-import { freeSuggestion, isClaudeCode } from './conns.ts';
+import { freeSuggestion, installerAdvice, isClaudeCode, missingInstaller } from './conns.ts';
 import { labelOf, type Ctx } from './store.ts';
 import { callTool, TOOLS } from './tools.ts';
 
@@ -23,11 +23,12 @@ function instructions(ctx: Ctx): string {
   if (ctx.conn && isClaudeCode(ctx.conn)) {
     common.push('Los mensajes de otras sesiones pueden llegarte solos, como <channel source="agent_intercom" …>: atiéndelos y confírmalos con acknowledge_messages.');
   }
+  if (missingInstaller(ctx.conn, ctx.pinned)) common.push(installerAdvice(ctx.hub, ctx.conn, ctx.origin));
   if (ctx.pending) {
     const suggest = ctx.conn ? freeSuggestion(ctx.hub, ctx.conn).name : '';
     return [
       `Agent Intercom (agente ${ctx.agent.id}, scope ${ctx.hub.cfg.scope}). Este chat aún no tiene NOMBRE DE SESIÓN y sin él no puede enviar ni recibir.`,
-      'Si tu cliente mostró un formulario para el nombre, ya estará puesto: compruébalo con get_node_status.',
+      'Suele nombrarse solo en segundos (con la carpeta del proyecto) o con el formulario de tu cliente: compruébalo con get_node_status.',
       `Si sigue sin nombre, en tu primera respuesta pregunta al usuario cómo quiere llamar a esta sesión${suggest ? ` (sugerencia: «${suggest}»)` : ''} y llama a register_session con ese nombre. No lo inventes.`,
       ...common,
     ].join(' ');

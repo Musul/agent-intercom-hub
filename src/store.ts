@@ -147,6 +147,8 @@ export class Hub {
   pendingRequests = new Map<string, { resolve: (msg: Record<string, unknown>) => void; at: number }>();
   /** Lo que dijo el hook SessionStart de un chat antes de que su conexión MCP llegara: clave `<agente>\n<instancia>`. */
   chatHints = new Map<string, { hint: ChatHint; at: number }>();
+  /** Conexiones cuyo último stream se cerró y cuándo: un chat de Claude Code cerrado deja así su nombre libre al instante. */
+  streamEnded = new Map<string, number>();
   private reqSeq = 0;
   /** Subidas REST en curso (tope para no agotar la memoria con cuerpos grandes a la vez). */
   activeUploads = 0;
@@ -208,6 +210,7 @@ export class Hub {
       let set = this.connStreams.get(c.connId);
       if (!set) this.connStreams.set(c.connId, (set = new Set()));
       set.add(c);
+      this.streamEnded.delete(c.connId);
     }
   }
 
@@ -222,7 +225,10 @@ export class Hub {
     if (c.connId) {
       const set = this.connStreams.get(c.connId);
       set?.delete(c);
-      if (set && set.size === 0) this.connStreams.delete(c.connId);
+      if (set && set.size === 0) {
+        this.connStreams.delete(c.connId);
+        this.streamEnded.set(c.connId, Date.now());
+      }
     }
     for (const sid of touched) this.syncCounts(sid);
     return touched;

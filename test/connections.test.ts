@@ -404,6 +404,48 @@ describe('reabrir un chat y varios chats en el mismo repo: sin preguntar el nomb
     await c.del();
   });
 
+  it('cliente sin instalador (solo la llave): se nombra con su carpeta (roots/list), numera si choca y un chat cerrado libera su nombre', async () => {
+    const roots = { name: 'claude-code', capabilities: { roots: { listChanged: true }, elicitation: { form: {} } } };
+    const open = async (answer: unknown) => {
+      const c = new Chat(b.base, ana, {}, roots);
+      await c.init();
+      assert.match(c.instructions, /sin su instalador/, 'el agente recibe el aviso para recomendar el instalador');
+      await c.open();
+      const req = await c.waitFor((e) => e.method === 'roots/list');
+      await c.post({ id: req.id, ...(answer as object) });
+      return c;
+    };
+    const ok = { result: { roots: [{ uri: 'file:///C:/Users/Ana/Proyecto%20Salud', name: 'Proyecto Salud' }] } };
+    const uno = await open(ok);
+    await sleep(100);
+    const st = (await uno.call('get_node_status')).data;
+    assert.equal(st.identity.address, 'ana/proyecto-salud');
+    assert.equal(st.session.cwd, 'C:/Users/Ana/Proyecto Salud');
+    assert.ok(st.warnings.some((w: string) => /install\.mjs --client claude/.test(w)));
+    const dos = await open(ok);
+    await sleep(100);
+    assert.equal(await address(dos), 'ana/proyecto-salud-2', 'otro chat abierto en la misma carpeta');
+    // El primero se cierra como Claude Code (se corta el stream, sin DELETE): su nombre queda libre al instante.
+    uno.closeStream();
+    await sleep(150);
+    const tres = await open(ok);
+    await sleep(100);
+    assert.equal(await address(tres), 'ana/proyecto-salud', 'al reabrir en el mismo repo recupera el mismo buzón');
+    assert.equal(asked(tres), false, 'sin formulario');
+    // Si el cliente no dice su carpeta, el formulario como antes.
+    const sin = await open({ error: { code: -32601, message: 'no' } });
+    await sin.waitFor((e) => e.method === 'elicitation/create', 1500);
+    for (const c of [dos, tres, sin]) c.closeStream();
+    for (const c of [uno, dos, tres, sin]) await c.del();
+  });
+
+  it('con instalador (X-Session-Instance) no hay aviso', async () => {
+    const c = await new Chat(b.base, ana, { 'X-Session-Instance': 'p70', 'X-Session-Name': 'con-instalador' }).init();
+    assert.doesNotMatch(c.instructions, /sin su instalador/);
+    assert.deepEqual((await c.call('get_node_status')).data.warnings, []);
+    await c.del();
+  });
+
   it('chat-start sin X-Session-Instance → 400', async () => {
     const r = await fetch(`${b.base}/v1/chat-start`, { method: 'POST', headers: { Authorization: `Bearer ${ana}` } });
     assert.equal(r.status, 400);

@@ -35,56 +35,42 @@ En Docker: `docker compose exec intercom node src/cli.ts <comando>`.
 
 ## 3. Conectar una sesión
 
-URL del MCP: `https://<tu-dominio>/mcp`. Autenticación: `Authorization: Bearer <clave>`. Nombre de la sesión:
-`X-Session-Name: <nombre>` (minúsculas, números, `.`, `-`, `_`; máx. 48).
+**Siempre con el instalador.** Configurar el MCP a mano (`claude mcp add --header 'Authorization: …'`) funciona, pero el
+cliente no manda el id del chat ni la carpeta: al reabrir una conversación no recupera su sesión (cada vez un buzón
+distinto o el formulario del nombre) y no recibe por hooks. El servidor lo detecta y el agente te recomienda el
+instalador.
 
-### Claude Code
-
-Guarda la clave en una variable de entorno (Windows: `setx AGENT_INTERCOM_KEY "aik_…"` y reabre la terminal) y
-añade el servidor:
+Cada persona, una vez en su PC (necesita Node ≥ 18 y una copia de este repo):
 
 ```bash
-claude mcp add --transport http agent_intercom https://intercom.example.com/mcp \
-  --header 'Authorization: Bearer ${AGENT_INTERCOM_KEY}' \
-  --header 'X-Session-Name: proyecto-a'
+# con una invitación (lo mejor: la llave queda solo para tu usuario, sin variables de entorno)
+node skill/agent-intercom/scripts/install.mjs --client claude --join "https://intercom.example.com/join#aii_…"
+
+# o con la llave ya guardada en ~/.agentintercom/agent.key o en AGENT_INTERCOM_KEY
+node skill/agent-intercom/scripts/install.mjs --client claude --url https://intercom.example.com
 ```
 
-**Un nombre por repo** (lo habitual): pon el servidor en el `.mcp.json` del repo con el nombre fijo, y cada repo es
-una sesión distinta:
+`--client` admite `claude`, `codex`, `opencode`, `antigravity` y `pi`. Si ya lo tenías a mano, ejecutar el instalador
+reemplaza esa configuración (deja copia `.bak-<fecha>` de lo que toca). Después, **abre un chat nuevo**.
 
-```json
-{
-  "mcpServers": {
-    "agent_intercom": {
-      "type": "http",
-      "url": "https://intercom.example.com/mcp",
-      "headers": {
-        "Authorization": "Bearer ${AGENT_INTERCOM_KEY}",
-        "X-Session-Name": "proyecto-a"
-      }
-    }
-  }
-}
-```
+Qué consigues:
 
-**Varias sesiones en el mismo repo:** usa una variable y elige el nombre al arrancar:
+- **Nombre automático:** cada chat se llama como su repo (y la rama si no es la principal). Si ya hay otro chat abierto
+  en ese repo, `repo-2`, `repo-3`… Cada chat tiene su buzón.
+- **Al reabrir una conversación** (`--resume`, `/resume`, VS Code) recupera su nombre y su buzón, sin preguntar.
+- Entrega por hooks y línea de estado del buzón (`📬 2 · ana/api · online`).
 
-```json
-"X-Session-Name": "${INTERCOM_SESSION:-proyecto-a}"
-```
-```bash
-INTERCOM_SESSION=proyecto-a-2 claude
-```
-
-Reglas de oro: **dos procesos con el mismo nombre comparten buzón**; sin nombre todos caen en `default`. Para
-ver cómo te ve el servidor: pídele al agente `get_node_status` (muestra `address`, p. ej. `ana/proyecto-a`, y
-los `warnings`).
+Nombre fijo para todos los chats (raro): `INTERCOM_SESSION=proyecto-a claude`. Preguntar siempre el nombre:
+`INTERCOM_ASK_NAME=1`. Para ver cómo te ve el servidor: pídele al agente `get_node_status` (muestra `address`, p. ej.
+`ana/proyecto-a`, y los `warnings`).
 
 ### Otros harness
 
-Cualquier cliente MCP con transporte HTTP (Streamable HTTP) y cabeceras personalizadas sirve: URL + las dos
-cabeceras de arriba. Si el cliente no puede mandar cabeceras, usa `?session=<nombre>` en la URL o una **clave fijada
-a la sesión** (`key:add --session`). Para scripts, el espejo REST (§5).
+Cualquier cliente MCP con transporte HTTP (Streamable HTTP) sirve con `Authorization: Bearer <clave>` y, para fijar el
+nombre, `X-Session-Name: <nombre>` (minúsculas, números, `.`, `-`, `_`; máx. 48). Sin esa cabecera, si el cliente
+declara `roots`, el servidor le pide su carpeta y nombra el chat con ella; si no, pregunta el nombre. Si el cliente no
+puede mandar cabeceras, usa `?session=<nombre>` en la URL o una **clave fijada a la sesión** (`key:add --session`).
+Para scripts, el espejo REST (§5).
 
 ## 4. Qué le dices a tu agente
 

@@ -70,6 +70,11 @@ documentación hechos; quedan los pasos de operador marcados **Falta**. Guía de
       + `process.exit`, Node 25 en Windows abortaba el hook). Desplegado en la VM el 2026-12-08 (esquema 5, copia
       previa `data/pre-deploy-20261208-095104.db`) e instalado en la PC del operador. **Falta:** reinstalar los scripts en las
       PC del equipo (`install.mjs`); probar en VS Code que `--resume` mantiene el `sessionId` en el registro del proceso.
+- [x] **Compañeros configurados a mano** (2026-12-09): `fmolletones`, `gmolletones` e `irodriguez` conectan solo con la llave
+      (sin `headersHelper`): cada apertura era un chat nuevo con formulario y acababan en buzones distintos. Servidor:
+      respaldo con `roots/list` (nombre por carpeta, `-2`… si choca; un chat cuyo stream se cerró libera su nombre al
+      instante) y aviso al agente para que recomiende `install.mjs`. `guia-equipo.md` ya no enseña la configuración a
+      mano. **Falta:** que cada uno ejecute el instalador.
 - [ ] Retirar las llaves de compañeros guardadas en claro en la PC del operador (~/.agentintercom/equipo/) cuando cada uno se dé de alta con invitación.
 
 **Siguiente paso para el operador, en orden:** (1) Owner: `channelsEnabled`; (2) desplegar el hub nuevo con `PUBLIC_URL` y
