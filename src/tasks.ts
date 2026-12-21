@@ -17,6 +17,14 @@ interface TaskRow {
   completed_at: number | null;
   tags: string;
   created_session: string | null;
+  set_id: string | null;
+  assignee_member_id: string | null;
+  created_member_id: string | null;
+  instructions: string | null;
+  status: string | null;
+  idempotency_key: string | null;
+  updated_at: number | null;
+  generation: number;
 }
 
 function view(t: TaskRow, states: Map<string, string>) {
@@ -38,9 +46,10 @@ function view(t: TaskRow, states: Map<string, string>) {
   };
 }
 
-const stateMap = (ctx: Ctx) => new Map(all<{ id: string; state: string }>(ctx.hub.db, 'SELECT id, state FROM tasks').map((r) => [r.id, r.state]));
+const stateMap = (ctx: Ctx) => new Map(all<{ id: string; state: string }>(ctx.hub.db, 'SELECT id, state FROM tasks WHERE set_id IS NULL').map((r) => [r.id, r.state]));
+/** Solo las tareas del pool antiguo (set_id NULL); las tareas de set se gestionan con sus propias herramientas. */
 const taskBy = (ctx: Ctx, id: string): TaskRow => {
-  const t = one<TaskRow>(ctx.hub.db, 'SELECT * FROM tasks WHERE id = ?', id);
+  const t = one<TaskRow>(ctx.hub.db, 'SELECT * FROM tasks WHERE id = ? AND set_id IS NULL', id);
   if (!t) throw new ToolError('unknown_task', `No existe la tarea ${id}.`, undefined, 404);
   return t;
 };
@@ -90,7 +99,7 @@ Resultado: ${clip(t.result, 1000)}` : ''}`, context: [{ kind: 'task', title: t.t
 export function addTask(ctx: Ctx, title: string, description = '', dependencies: string[] = [], tags: string[] = []) {
   const states = stateMap(ctx);
   for (const d of dependencies) if (!states.has(d)) throw new ToolError('unknown_task', `La dependencia ${d} no existe.`, undefined, 404);
-  if (one<{ n: number }>(ctx.hub.db, `SELECT COUNT(*) AS n FROM tasks WHERE state != 'done'`)!.n >= ctx.hub.cfg.maxOpenTasks) {
+  if (one<{ n: number }>(ctx.hub.db, `SELECT COUNT(*) AS n FROM tasks WHERE set_id IS NULL AND state != 'done'`)!.n >= ctx.hub.cfg.maxOpenTasks) {
     throw new ToolError('too_many_tasks', 'Hay demasiadas tareas abiertas; completa o limpia algunas.', undefined, 429);
   }
   const id = newId('tsk');
@@ -107,7 +116,7 @@ export function addTask(ctx: Ctx, title: string, description = '', dependencies:
 
 export function listTasks(ctx: Ctx, ready?: boolean, filter: { tag?: string; mine?: boolean; state?: string } = {}) {
   const states = stateMap(ctx);
-  let tasks = all<TaskRow>(ctx.hub.db, 'SELECT * FROM tasks ORDER BY created_at, rowid').map((t) => ({ ...view(t, states), claimedSession: t.claimed_session, createdSession: t.created_session }));
+  let tasks = all<TaskRow>(ctx.hub.db, 'SELECT * FROM tasks WHERE set_id IS NULL ORDER BY created_at, rowid').map((t) => ({ ...view(t, states), claimedSession: t.claimed_session, createdSession: t.created_session }));
   if (ready !== undefined) tasks = tasks.filter((t) => t.ready === ready);
   if (filter.state) tasks = tasks.filter((t) => t.state === filter.state);
   if (filter.tag) {
@@ -151,7 +160,7 @@ export function completeTask(ctx: Ctx, id: string, result = '') {
   tellCreator(ctx, done, 'completada');
   // Las tareas que dependían de esta y ya quedan listas se anuncian a quien tenga sus etiquetas.
   const states = stateMap(ctx);
-  for (const t of all<TaskRow>(ctx.hub.db, `SELECT * FROM tasks WHERE state = 'open' AND deps LIKE ?`, `%${id}%`)) {
+  for (const t of all<TaskRow>(ctx.hub.db, `SELECT * FROM tasks WHERE set_id IS NULL AND state = 'open' AND deps LIKE ?`, `%${id}%`)) {
     if (view(t, states).ready) announce(ctx, t, 'lista');
   }
   return view(done, states);

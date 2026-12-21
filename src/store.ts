@@ -48,6 +48,34 @@ export interface SessionFull extends SessionRow {
   agent_kind: string;
 }
 
+/** Set de coordinación (identidad propia por miembro, token `aim_…`). */
+export interface SetRow {
+  id: string;
+  name: string;
+  status: string;
+  created_at: number;
+  closed_at: number | null;
+}
+
+/** Miembro de un set: agente autenticado + nombre/rol + sesión vinculada + token hasheado. */
+export interface SetMemberRow {
+  id: string;
+  set_id: string;
+  agent_id: string;
+  name: string;
+  role: string;
+  parent_member_id: string | null;
+  token_hash: string;
+  ordinal: number;
+  session_id: string | null;
+  harness: string | null;
+  repo: string | null;
+  activity: string;
+  activity_at: number;
+  retired_at: number | null;
+  created_at: number;
+}
+
 /** Conexión MCP con estado: una por chat abierto (cabecera Mcp-Session-Id). */
 export interface ConnRow {
   id: string;
@@ -114,6 +142,8 @@ export interface Ctx {
   signal?: AbortSignal | undefined;
   /** Origen público (https://host) para construir enlaces (panel web). */
   origin?: string | undefined;
+  /** Identidad del set resuelta desde `X-Intercom-Set-Token` (nunca por argumentos de herramienta). */
+  set?: { set: SetRow; member: SetMemberRow } | undefined;
 }
 
 interface PushRow {
@@ -142,6 +172,8 @@ export class Hub {
   /** Streams por conexión MCP (también los de conexiones aún sin nombre). */
   connStreams = new Map<string, Set<StreamClient>>();
   waiters = new Map<string, Set<() => void>>();
+  /** Esperas de cross_set_wait, por `setId:memberId`. */
+  setWaiters = new Map<string, Set<() => void>>();
   lastTouch = new Map<string, number>();
   /** Peticiones del servidor al cliente (elicitation/create) esperando respuesta: clave `<conexión>:<id>`. */
   pendingRequests = new Map<string, { resolve: (msg: Record<string, unknown>) => void; at: number }>();
@@ -342,12 +374,38 @@ export class Hub {
     });
   }
 
+  /** Espera acotada de cross_set_wait (se despierta al llegar una respuesta o al vencer). */
+  waitSet(key: string, ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      let set = this.setWaiters.get(key);
+      if (!set) this.setWaiters.set(key, (set = new Set()));
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        set!.delete(done);
+        if (set!.size === 0) this.setWaiters.delete(key);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      set.add(done);
+      signal?.addEventListener('abort', done, { once: true });
+    });
+  }
+
+  wakeSet(key: string): void {
+    const set = this.setWaiters.get(key);
+    if (!set) return;
+    for (const fn of [...set]) fn();
+  }
+
   close(): void {
     for (const set of [...this.streams.values(), ...this.connStreams.values()]) for (const c of set) c.end();
     this.streams.clear();
     this.connStreams.clear();
     for (const set of this.waiters.values()) for (const f of [...set]) f();
     this.waiters.clear();
+    for (const set of this.setWaiters.values()) for (const f of [...set]) f();
+    this.setWaiters.clear();
   }
 }
 
@@ -377,7 +435,7 @@ function channelNote(m: PushRow, to: string) {
 
 /** Cómo se nombra el tipo de un mensaje en el texto que entra al chat (igual que en los clientes). */
 export const kindLabel = (kind: string, mode: string): string =>
-  kind === 'channel' ? 'aviso de canal' : kind === 'human' ? 'respuesta de una persona' : kind === 'task' ? 'aviso de tarea' : kind === 'system' ? 'aviso del servidor' : mode;
+  kind === 'channel' ? 'aviso de canal' : kind === 'human' ? 'respuesta de una persona' : kind === 'task' ? 'aviso de tarea' : kind === 'system' ? 'aviso del servidor' : kind === 'pointer' ? 'aviso de coordinación' : mode;
 
 export function audit(hub: Hub, agentId: string | null, sessionId: string | null, action: string, detail = ''): void {
   run(hub.db, 'INSERT INTO audit (at, agent_id, session_id, action, detail) VALUES (?,?,?,?,?)', Date.now(), agentId, sessionId, action, detail);

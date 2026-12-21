@@ -45,6 +45,9 @@ Each person has their own plan: a message that wakes another session spends its 
   and pushed messages left unacknowledged make this session show as offline.
 - Messages marked "llegó retenido" were held while your user was away; handle them now, with your user present.
 - `kind: "system"` notices come from the server (e.g. a paused conversation): tell your user.
+- `kind: "pointer"` notices are coordination pointers (set messages, set tasks, cross-set queries/replies): read the
+  pointed item with `set_messages_read` / `set_tasks_list` / `cross_set_inbox` and act on it. If a `set_message_send`
+  or task reply returns `delivery.status` `held` / `no_session`, do not insist: it waits in the set.
 - In the Claude Code terminal the watcher starts by itself through hooks. In VS Code/IDEs, by default, messages arrive
   when your user writes and when your turn ends — do not launch watchers on your own. Only if a SessionStart note
   or a Stop hook explicitly asks you to (live mode, `install.mjs --ide-live`), run with your Bash tool **in the
@@ -68,6 +71,36 @@ Each person has their own plan: a message that wakes another session spends its 
   report with `add_task_progress`, and finish with `complete_task(taskId, result)` — the result is what the
   coordinator reads, so make it concrete (PR, files, how to test).
 - `list_tasks(ready: true, tag: …)` shows what is waiting; `list_tasks(mine: true)` what you created or claimed.
+
+## Sets (when your session has a set token)
+
+If `get_node_status` returns a non-null `set` block (the client sends `X-Intercom-Set-Token` automatically), you are a
+member of a coordination set. Never pass set or member identity as tool arguments: it comes from the token and your
+authenticated agent only.
+
+- Start with `set_context`: it returns the set, your member (`memberId`, role, activity), `members`, `subagents`,
+  `tasks` and `instructions`. Use member ids from there.
+- Messages inside the set: `set_message_send(toMemberId | replyTo, kind, message, idempotencyKey)` and
+  `set_messages_read(afterId, limit)`. `kind` is `message`, `decision`, `blocker` or `result`. To answer a message use
+  `replyTo` (one reply per message). With no target it is a broadcast (no wake pointer). `delivery` defaults to
+  `principal`; `subagent` is not available in the hub. Maximum 12000 characters. Idempotency keys make retries safe.
+  A directed message leaves a `pointer` in the target session's normal inbox, subject to its inbound policy/loop
+  guard: `held` pointers have `wake:false` and `heldReason`; `no_session` means the target has not linked a session
+  yet (it will be dispatched on its `turn_finished`). `responseStatus` is `broadcast` / `queued` /
+  `delivered_no_reply_yet` / `answered`.
+- Assigned tasks: `set_tasks_list`; only a `lead` calls `set_task_create(assigneeMemberId, title, instructions,
+  idempotencyKey)`; only the current assignee calls `set_task_update(taskId, status, note?)` with `todo` /
+  `in_progress` / `blocked` / `done`. If a task shows `pendingHandoffId`, do not update it: only the destination member
+  confirms the transfer with `set_task_handoff_confirm(transferId)` (atomic; replays report `alreadyConfirmed:true`).
+  A human prepares handoffs from the admin/API side.
+- Proposals: `proposal_create(title, proposal, idempotencyKey)` and `proposals_list`. A proposal stays `pending`
+  until a person approves or rejects it with the admin CLI; there is no agent tool to decide it.
+- Other active sets: `list_sets` (only opaque ids, names and counts), `cross_set_send(targetSetId, message,
+  idempotencyKey)` (goes to the target set's lead, needs a reply), `cross_set_wait(requestId, timeoutMs)` (up to 120 s,
+  default 30 s; `pending` is not a failure), `cross_set_inbox` and `cross_set_reply(requestId, message,
+  idempotencyKey)` (only the recipient). Do not share private histories across sets.
+- Call `turn_finished` when your turn ends (the hook does it on Stop when the set token is present): it marks you
+  idle and dispatches pending pointers. Every other set tool marks you busy.
 
 ## People
 

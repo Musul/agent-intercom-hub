@@ -32,6 +32,8 @@ export interface Config {
   maxConcurrentUploads: number;
   maxConcurrentDownloads: number;
   maxMessageChars: number;
+  /** Tope de un mensaje de set (set_message_send / cross_set_send / nota de tarea). */
+  maxSetMessageChars: number;
   maxSessionsPerAgent: number;
   /** Mensajes sin confirmar que admite el buzón de UNA sesión (frena inundaciones). */
   maxPendingPerSession: number;
@@ -104,6 +106,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, over: Partial<C
     maxConcurrentUploads: num(env.MAX_CONCURRENT_UPLOADS, 2),
     maxConcurrentDownloads: num(env.MAX_CONCURRENT_DOWNLOADS, 4),
     maxMessageChars: num(env.MAX_MESSAGE_CHARS, 32 * 1024),
+    maxSetMessageChars: num(env.MAX_SET_MESSAGE_CHARS, 12000),
     maxSessionsPerAgent: num(env.MAX_SESSIONS_PER_AGENT, 200),
     maxPendingPerSession: num(env.MAX_PENDING_PER_SESSION, 1000),
     maxStreamsPerSession: num(env.MAX_STREAMS_PER_SESSION, 5),

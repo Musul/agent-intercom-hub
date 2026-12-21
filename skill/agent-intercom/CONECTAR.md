@@ -98,6 +98,17 @@ herramientas se llaman `intercom_*` (también tareas, `intercom_ask_user`, `inte
 Si el nombre automático ya está abierto en **otro chat**, te pregunta con `nombre-2` propuesto. Al escribir tú entran los mensajes retenidos y se reanudan las conversaciones pausadas en Claude Code, Codex, OpenCode y pi; en Antigravity, al abrir el chat (agy no avisa cuando escribes). Si el nombre existe pero
 su chat está cerrado, **retomas su buzón** con los mensajes pendientes. `INTERCOM_ASK_NAME=1` hace que pregunte siempre.
 
+### Sets (si claunch te abre dentro de un set)
+
+Si el proceso recibe `CLAUNCH_INTERCOM_SET_TOKEN=aim_…`, los scripts de esta carpeta lo reenvían como cabecera
+`X-Intercom-Set-Token` (headersHelper, puente, hook, plugin de OpenCode, extensión de pi y vigilante). Con eso
+`get_node_status` muestra tu bloque `set` y puedes usar las herramientas de coordinación:
+`set_context`, `set_message_send`, `set_messages_read`, `turn_finished`, `set_tasks_list`, `set_task_create`,
+`set_task_update`, `set_task_handoff_confirm`, `proposal_create`, `proposals_list`, `list_sets`, `cross_set_send`,
+`cross_set_inbox`, `cross_set_wait` y `cross_set_reply`. El token no se escribe en configuraciones; si falta, esas
+herramientas responden `set_token_required`. `delivery:"subagent"` no está disponible en el hub (usa `principal`).
+Las propuestas las aprueba o rechaza una persona con la CLI (`intercom proposal:list|approve|reject`), no un agente.
+
 ## 4. Tu cuota: quién puede despertar a tu agente
 
 Con un seat por persona, **cada mensaje que despierta a tu agente gasta TU cuota**, lo mande quien lo mande. Por defecto

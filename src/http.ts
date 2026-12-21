@@ -11,7 +11,8 @@ import { redeemInvite } from './invites.ts';
 import { lastBackup } from './admin.ts';
 import { handleWeb, originOf } from './web.ts';
 import { one, run, type AgentRow, type ConnRow, type Ctx, type Hub, type SessionRow, type StreamClient } from './store.ts';
-import { callTool, TOOLS } from './tools.ts';
+import { callTool, toolList } from './tools.ts';
+import { bindSessionToMember, cancelTaskHandoff, prepareTaskHandoff, verifySetToken, type SetIdentity } from './sets.ts';
 import { norm, ToolError } from './util.ts';
 import { Counter, header, readBody, SEC_HEADERS, sendJson } from './httputil.ts';
 
@@ -72,7 +73,7 @@ function sessionOfInstance(hub: Hub, agentId: string, instance: string): string 
   return s.name;
 }
 
-async function buildCtx(hub: Hub, req: IncomingMessage, url: URL, auth: Auth, res: ServerResponse): Promise<Ctx> {
+async function buildCtx(hub: Hub, req: IncomingMessage, url: URL, auth: Auth, res: ServerResponse, setAuth?: SetIdentity): Promise<Ctx> {
   const asked = (header(req, 'x-session-name') ?? url.searchParams.get('session') ?? undefined)?.toLowerCase();
   let name: string;
   const instance = header(req, 'x-session-instance');
@@ -100,9 +101,14 @@ async function buildCtx(hub: Hub, req: IncomingMessage, url: URL, auth: Auth, re
   if (name === 'default' && !auth.pinned) {
     warnings.push('Sesión sin nombre: usa el header X-Session-Name para que tus compañeros te distingan de otras sesiones de la misma clave.');
   }
+  let set: Ctx['set'];
+  if (setAuth) {
+    const member = bindSessionToMember(hub, setAuth, session.id, now);
+    set = { set: setAuth.set, member };
+  }
   const ac = new AbortController();
   res.on('close', () => ac.abort());
-  return { hub, agent: auth.agent, session, keyId: auth.keyId, warnings, now, signal: ac.signal, origin: originOf(hub, req) };
+  return { hub, agent: auth.agent, session, keyId: auth.keyId, warnings, now, signal: ac.signal, origin: originOf(hub, req), set };
 }
 
 /** X-Session-Tags: «repo, rama» que propone el cliente (máx. 10, normalizadas como las de set_session_info). */
@@ -206,10 +212,23 @@ async function handle(hub: Hub, req: IncomingMessage, res: ServerResponse, rate:
   const limited = rate.hit(auth.keyId, cfg.ratePerMinute);
   if (limited) return sendAndClose(req, res, 429, { error: 'rate_limited' }, { 'Retry-After': String(limited) });
 
+  // Identidad de set por cabecera (nunca por argumentos). Cabecera duplicada = ambigua y se rechaza.
+  const setTokenCount = req.rawHeaders.filter((h, i) => i % 2 === 0 && h.toLowerCase() === 'x-intercom-set-token').length;
+  if (setTokenCount > 1) return sendAndClose(req, res, 400, { error: 'duplicate_set_token', message: 'La cabecera X-Intercom-Set-Token está duplicada.' });
+  let setAuth: SetIdentity | undefined;
+  if (setTokenCount === 1) {
+    try {
+      setAuth = verifySetToken(hub, header(req, 'x-intercom-set-token') ?? '', auth.agent.id);
+    } catch (e) {
+      if (e instanceof ToolError) return sendAndClose(req, res, e.status, { error: e.code, message: e.message });
+      throw e;
+    }
+  }
+
   let ctx: Ctx;
   if (path === '/mcp') {
     try {
-      return await handleMcp(hub, req, res, url, auth);
+      return await handleMcp(hub, req, res, url, auth, setAuth);
     } catch (e) {
       if (e instanceof ToolError) return sendAndClose(req, res, e.status, { error: e.code, message: e.message });
       throw e;
@@ -229,7 +248,7 @@ async function handle(hub: Hub, req: IncomingMessage, res: ServerResponse, rate:
   }
 
   try {
-    ctx = await buildCtx(hub, req, url, auth, res);
+    ctx = await buildCtx(hub, req, url, auth, res, setAuth);
   } catch (e) {
     if (e instanceof ToolError) return sendAndClose(req, res, e.status, { error: e.code, message: e.message });
     throw e;
@@ -246,7 +265,7 @@ async function handle(hub: Hub, req: IncomingMessage, res: ServerResponse, rate:
   }
   // Espejo REST de las herramientas, para curl y scripts: GET /v1/tools · POST /v1/tools/<nombre>
   if (path === '/v1/tools' && req.method === 'GET') {
-    return sendJson(res, 200, { tools: TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) });
+    return sendJson(res, 200, { tools: toolList() });
   }
   // Adjuntos grandes por REST (hasta MAX_UPLOAD_BYTES): POST con el archivo en bruto y GET para bajarlo.
   if (path === '/v1/attachments' && req.method === 'POST') {
@@ -288,6 +307,25 @@ async function handle(hub: Hub, req: IncomingMessage, res: ServerResponse, rate:
       return void res.end(data);
     } catch (e) {
       return restFail(req, res, e);
+    }
+  }
+  // Traspaso de tareas de set por REST (requiere clave de agente + X-Intercom-Set-Token).
+  const ho = /^\/v1\/tasks\/([A-Za-z0-9_-]{1,100})\/handoff(\/cancel)?$/.exec(path);
+  if (ho && req.method === 'POST') {
+    let args: unknown = {};
+    try {
+      const raw = (await readBody(req, cfg.maxBodyBytes)).toString('utf8');
+      if (raw.trim()) args = JSON.parse(raw);
+    } catch (e) {
+      if (e instanceof ToolError) return sendAndClose(req, res, e.status, { ok: false, error: { code: e.code, message: e.message } }, {}, e.status === 413 ? LINGER_MAX : DRAIN_MAX);
+      return sendJson(res, 400, { ok: false, error: { code: 'invalid_json', message: 'JSON inválido.' } });
+    }
+    try {
+      const result = ho[2] ? cancelTaskHandoff(ctx, ho[1]!, args) : prepareTaskHandoff(ctx, ho[1]!, args);
+      return sendJson(res, 200, { ok: true, result });
+    } catch (e) {
+      if (e instanceof ToolError) return sendJson(res, e.status, { ok: false, error: { code: e.code, message: e.message, ...(e.data ?? {}) } });
+      throw e;
     }
   }
   const m = /^\/v1\/tools\/([a-z_]+)$/.exec(path);
@@ -352,15 +390,19 @@ const NULL_SESSION = (agentId: string, now: number): SessionRow => ({
 });
 
 /** Contexto de una petición que llega por una conexión MCP con estado (Mcp-Session-Id). */
-function connCtx(hub: Hub, auth: Auth, conn: ConnRow, res: ServerResponse, req: IncomingMessage): Ctx {
+function connCtx(hub: Hub, auth: Auth, conn: ConnRow, res: ServerResponse, req: IncomingMessage, setAuth?: SetIdentity): Ctx {
   const now = Date.now();
   touchConnection(hub, conn, now);
   const ac = new AbortController();
   res.on('close', () => ac.abort());
   const base = { hub, agent: auth.agent, conn, keyId: auth.keyId, now, signal: ac.signal, pinned: auth.pinned, origin: originOf(hub, req) };
   const row = conn.session_id ? one<SessionRow>(hub.db, 'SELECT * FROM sessions WHERE id = ?', conn.session_id) : undefined;
-  if (row) return { ...base, session: ensureSession(hub, auth.agent, row.name, {}, now), warnings: [] };
-  return { ...base, session: NULL_SESSION(auth.agent.id, now), pending: true, warnings: ['Este chat aún no tiene nombre de sesión: pregunta al usuario y llama a register_session.'] };
+  if (row) {
+    const session = ensureSession(hub, auth.agent, row.name, {}, now);
+    const set = setAuth ? { set: setAuth.set, member: bindSessionToMember(hub, setAuth, session.id, now) } : undefined;
+    return { ...base, session, ...(set ? { set } : {}), warnings: [] };
+  }
+  return { ...base, session: NULL_SESSION(auth.agent.id, now), pending: true, ...(setAuth ? { set: { set: setAuth.set, member: setAuth.member } } : {}), warnings: ['Este chat aún no tiene nombre de sesión: pregunta al usuario y llama a register_session.'] };
 }
 
 
@@ -369,7 +411,7 @@ function connCtx(hub: Hub, auth: Auth, conn: ConnRow, res: ServerResponse, req: 
  * con la cabecera, cada petición se atribuye a esa conexión. DELETE la cierra (chat cerrado). Sin cabecera y sin
  * `initialize` funciona como siempre: sin estado, la sesión sale de X-Session-Name.
  */
-async function handleMcp(hub: Hub, req: IncomingMessage, res: ServerResponse, url: URL, auth: Auth): Promise<void> {
+async function handleMcp(hub: Hub, req: IncomingMessage, res: ServerResponse, url: URL, auth: Auth, setAuth?: SetIdentity): Promise<void> {
   const sid = header(req, 'mcp-session-id');
   let conn: ConnRow | undefined;
   if (sid) {
@@ -383,7 +425,7 @@ async function handleMcp(hub: Hub, req: IncomingMessage, res: ServerResponse, ur
     return void res.end();
   }
   if (req.method === 'GET' && (header(req, 'accept') ?? '').includes('text/event-stream')) {
-    return openStream(hub, conn ? connCtx(hub, auth, conn, res, req) : await buildCtx(hub, req, url, auth, res), req, res);
+    return openStream(hub, conn ? connCtx(hub, auth, conn, res, req, setAuth) : await buildCtx(hub, req, url, auth, res, setAuth), req, res);
   }
   if (req.method !== 'POST') return sendAndClose(req, res, 405, { error: 'method_not_allowed' }, { Allow: 'GET, POST, DELETE' });
   let body: unknown;
@@ -417,7 +459,7 @@ async function handleMcp(hub: Hub, req: IncomingMessage, res: ServerResponse, ur
     );
     created = true;
   }
-  const ctx = conn ? connCtx(hub, auth, conn, res, req) : await buildCtx(hub, req, url, auth, res);
+  const ctx = conn ? connCtx(hub, auth, conn, res, req, setAuth) : await buildCtx(hub, req, url, auth, res, setAuth);
   const { payload } = await handleRpc(ctx, body);
   const extra: Record<string, string> = created && conn ? { 'Mcp-Session-Id': conn.id } : {};
   if (payload === undefined) {

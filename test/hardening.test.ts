@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { backup } from '../src/admin.ts';
 import { cleanMediaType } from '../src/files.ts';
-import { auth, boot, j, tool } from './helpers.ts';
+import { addSetMember, createSet } from '../src/sets.ts';
+import { auth, boot, j, tool, toolX } from './helpers.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -463,6 +464,35 @@ describe('endurecimiento descubierto por la batería adversarial', () => {
     const bad = () => fetch(`${b.base}/mcp`, { method: 'POST', headers: { Authorization: 'Bearer aik_mala' }, body: '{}' }).then((r) => r.status);
     assert.deepEqual([await bad(), await bad(), await bad()], [401, 401, 429]);
     assert.equal((await tool(b.base, k, 's', 'get_node_status')).ok, true); // misma IP, clave válida: entra
+    await b.close();
+  });
+
+  it('sets: cabecera duplicada, tool sin token, identidad suplantada y mensaje gigante no rompen ni filtran', async () => {
+    const b = await boot({ ratePerMinute: 10_000 });
+    const ka = b.agent('ana');
+    const kb = b.agent('beto');
+    const set = createSet(b.hub, 's');
+    const ma = addSetMember(b.hub, set.id, 'ana', { role: 'lead', name: 'a' });
+    const mb = addSetMember(b.hub, set.id, 'beto', { role: 'member', name: 'b' });
+    assert.equal((await tool(b.base, ka, 'x', 'set_context')).data.code, 'set_token_required');
+    for (const body of ['{"setId":"x"}', '{"__proto__":{"a":1}}', '{"toMemberId":"' + mb.member.id + '","fromMemberId":"' + ma.member.id + '","message":"m"}']) {
+      const r = await fetch(`${b.base}/v1/tools/set_message_send`, { method: 'POST', headers: { ...auth(ka, 'x'), 'X-Intercom-Set-Token': ma.token }, body });
+      assert.equal(r.status, 400, body);
+    }
+    const big = await toolX(b.base, ka, 'x', { 'X-Intercom-Set-Token': ma.token }, 'set_message_send', { toMemberId: mb.member.id, message: 'x'.repeat(12001) });
+    assert.equal(big.ok, false);
+    assert.equal(big.data.code, 'message_too_large');
+    assert.equal(big.data.status, 413);
+    const dupStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(`${b.base}/v1/tools/set_context`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ka}`, 'X-Session-Name': 'dup', 'Content-Type': 'application/json', 'X-Intercom-Set-Token': [ma.token, ma.token] },
+      }, (res) => { res.resume(); resolve(res.statusCode ?? 0); });
+      req.on('error', reject);
+      req.end('{}');
+    });
+    assert.equal(dupStatus, 400);
+    assert.equal((await tool(b.base, ka, 'x', 'list_peers')).ok, true);
     await b.close();
   });
 

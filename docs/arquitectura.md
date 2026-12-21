@@ -149,7 +149,7 @@ canales y los **reclamos** de tareas son por sesión.
 | Bloquear a usuarios legítimos que comparten IP (NAT) | El freno de fuerza bruta solo cuenta claves **falsas**: quien trae una clave válida entra siempre |
 | Falsear la IP con `X-Forwarded-For` | Con proxy de confianza se usa la IP que añadió el proxy (la de la derecha, `TRUST_PROXY_HOPS`); sin proxy se ignora la cabecera |
 | Servir HTML/SVG subido como adjunto | Descarga siempre como `attachment`, `nosniff`, CSP `sandbox`; los tipos peligrosos salen como binario; el MIME se sanea |
-| Streams SSE y esperas largas sin fin | Máximo 3 streams y 5 esperas por sesión |
+| Streams SSE y esperas largas sin fin | Máximo 5 streams y 5 esperas por sesión |
 | Crear canales, tareas, flujos o sesiones sin límite | Topes configurables (500 / 5000 / 200 / 200) |
 
 ## 8. Almacenamiento y mantenimiento
@@ -157,7 +157,9 @@ canales y los **reclamos** de tareas son por sesión.
 SQLite (WAL) en un solo archivo, migraciones versionadas con `PRAGMA user_version`. Cada hora el servidor borra los
 mensajes cerrados (`acknowledged`/`expired`) y los adjuntos con más de `RETENTION_DAYS` días, y la auditoría con más
 de 90. Los mensajes **pendientes no se borran nunca**. Copia de seguridad: `sqlite3 intercom.db ".backup copia.db"`
-(o copiar el volumen con el servidor parado).
+(o copiar el volumen con el servidor parado). La migración 6 añade sets, miembros, mensajes/consultas de set,
+propuestas, eventos de tarea y traspasos; `backup:verify`, `backup:test`, `restore`, `maintenance` y `stats` siguen
+funcionando y los recuentos de copia incluyen `sets`, `setMembers`, `setMessages`, `setRequests` y `proposals`.
 
 ## 9. Decisiones y límites conocidos
 
@@ -200,3 +202,31 @@ cuota de **su dueño**, y nadie ve ya las sesiones de los demás en la app. Lo a
 | VS Code recibe por hooks por defecto | Relanzar el vigilante en cada turno gastaba una llamada de herramienta por turno | Sin canal, un chat quieto en el IDE recibe al siguiente turno (`--ide-live` lo cambia) |
 | Panel con visibilidad `own` por defecto | Las conversaciones directas entre otras personas no son de todos | Para supervisar todo el equipo hay que activar `WEB_VISIBILITY=all` |
 | Token de invitación y de panel en el fragmento (`#`) | No aparece en logs del proxy ni en `Referer` | El enlace solo funciona con un navegador o el instalador |
+
+## 11. Sets: identidad acotada por miembro y coordinación (2026-12)
+
+Para sustituir el MCP embebido de claunch sin meter configuración local en el hub, se añaden sets con identidad
+propia. Un set agrupa miembros (`lead` / `member` / `subagent`, con `parent_member_id` opcional); cada miembro se ata a
+un agente y recibe un token opaco `aim_…` que solo se muestra UNA vez al crearlo por CLI (`member:add`). En la base
+solo queda su SHA-256 (`set_members.token_hash`). La cabecera `X-Intercom-Set-Token` se valida junto a la clave del
+agente: tiene que existir, no estar retirada, pertenecer al mismo agente (`set_agent_mismatch`) y a un set activo
+(`set_closed`); duplicarla es `400 duplicate_set_token`. Ninguna herramienta recibe identidad por argumentos
+(`additionalProperties:false`): el set, el miembro y la sesión se deducen del token y de la conexión autenticada.
+
+La primera petición con token y sesión vincula la sesión al miembro en `set_member_sessions` dentro de una
+transacción; una sesión no puede quedar en dos sets activos (`409 session_bound`). Al cerrar un set sus tokens dejan
+de valer y la sesión se puede volver a vincular. `get_node_status` expone un bloque `set` (o `null`).
+
+| Pieza | Dónde | Qué hace |
+|---|---|---|
+| Mensajes de set | `sets.ts` (`set_message_send`, `set_messages_read`) | Hasta 12000 caracteres; destino un miembro o difusión (`recipient NULL`, sin pointer); `kind` message/decision/blocker/result; `replyTo` validado (solo el receptor responde, una vez); idempotencia por emisor+clave; `delivery=principal` por defecto (`subagent` no disponible). Cada envío dirigido crea un aviso `kind:"pointer"` en el buzón normal (`messages`) de la sesión vinculada al destino aplicando política de entrada y freno de bucles: retenido → `wake=0` + `heldReason`; si no hay sesión → `no_session`; si está en `off` → `peer_not_accepting`. `set_messages_read` pagina con `afterId`/`limit`, marca `delivered_at` y calcula `responseStatus` |
+| Actividad y fin de turno | `sets.ts`, `intercom-hook.mjs` | Toda herramienta de set deja al miembro `busy`; `turn_finished` lo deja `idle` y despacha avisos pendientes (`no_session`/`inbox_full`/`blocked`) de mensajes, consultas y traspasos. El hook Stop lo llama si hay `CLAUNCH_INTERCOM_SET_TOKEN`; headersHelper, puente, plugin de OpenCode, extensión de pi, vigilante y estado reenvían el token como cabecera |
+| Tareas asignadas | `tasks` (columnas de set) + `task_events` + `task_handoffs` | `set_task_create` solo lead, idempotente, avisa al responsable; `set_task_update` solo responsable, bloqueado mientras hay handoff pendiente, registra eventos y nota/progreso. El traspaso se prepara por REST (`POST /v1/tasks/:id/handoff`, responsable o lead, tarea `in_progress`, destino del mismo set, `generation` validada, idempotente) y se confirma con `set_task_handoff_confirm` solo por el destino en transacción atómica que cambia responsable e incrementa `generation`; replay idempotente y una única confirmación gana. Se puede cancelar por REST. Las tareas del pool antiguo (`set_id NULL`) quedan aisladas de las de set |
+| Propuestas | `proposals`, `proposal_create`, `proposals_list`, CLI | `proposal_create` idempotente por autor+clave; estado visible; no existe herramienta de decisión: una persona aprueba/rechaza con `intercom proposal:approve|reject` |
+| Entre sets | `set_requests`, `list_sets`, `cross_set_send/inbox/wait/reply` | `list_sets` muestra solo otros sets activos (nombre, miembros, leads; sin secretos ni rutas). `cross_set_send` envía al lead activo del destino con idempotencia y pointer; `cross_set_inbox` lee consultas recibidas y respuestas; `cross_set_wait` espera acotada 1..120 s (def. 30 s) con tope de esperas por miembro y se despierta con la respuesta; `cross_set_reply` solo por el destinatario, marca `answered` atómicamente, idempotente y deja pointer al solicitante. El destino se valida dentro del set y las consultas ajenas devuelven `unknown_request` |
+| Anotaciones MCP | `tools.ts` (`toolList`) | `tools/list` y `/v1/tools` publican `annotations {readOnlyHint, destructiveHint:false, openWorldHint:false}`; las consultas llevan `readOnlyHint:true` |
+
+**Diferido (solo local de claunch, fuera del hub):** consultas de agentes/sesiones/consumo locales, eventos de
+proceso/PTY y logs de comandos, catálogo de skills desde el sistema de archivos local, listado de ramas locales,
+lanzar subagentes o delegar entre arneses, y que aprobar una propuesta aplique configuración de claunch. El hub
+tampoco ofrece `delivery:"subagent"`: los avisos van siempre al buzón normal de la sesión vinculada (`principal`).

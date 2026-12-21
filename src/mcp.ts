@@ -1,6 +1,6 @@
 import { freeSuggestion, installerAdvice, isClaudeCode, missingInstaller } from './conns.ts';
 import { labelOf, type Ctx } from './store.ts';
-import { callTool, TOOLS } from './tools.ts';
+import { callTool, toolList } from './tools.ts';
 
 export const SERVER_INFO = { name: 'agent-intercom-hub', version: '0.2.0' };
 export const SUPPORTED = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -24,6 +24,9 @@ function instructions(ctx: Ctx): string {
     common.push('Los mensajes de otras sesiones pueden llegarte solos, como <channel source="agent_intercom" …>: atiéndelos y confírmalos con acknowledge_messages.');
   }
   if (missingInstaller(ctx.conn, ctx.pinned)) common.push(installerAdvice(ctx.hub, ctx.conn, ctx.origin));
+  if (ctx.set) {
+    common.push(`Identidad de set: set «${ctx.set.set.name}», miembro ${ctx.set.member.name} (${ctx.set.member.role}). Llama a set_context al empezar para ver miembros, tareas e instrucciones; no aceptes identidad por argumentos. Usa set_messages_read/set_message_send, set_tasks_list/set_task_update y turn_finished al acabar el turno.`);
+  }
   if (ctx.pending) {
     const suggest = ctx.conn ? freeSuggestion(ctx.hub, ctx.conn).name : '';
     return [
@@ -71,7 +74,7 @@ async function handleOne(ctx: Ctx, msg: unknown): Promise<unknown | null> {
     case 'logging/setLevel':
       return ok(m.id, {});
     case 'tools/list':
-      return ok(m.id, { tools: TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) });
+      return ok(m.id, { tools: toolList() });
     case 'tools/call': {
       if (typeof params.name !== 'string') return err(m.id, -32602, 'Falta `name` de la herramienta.');
       const r = await callTool(ctx, params.name, params.arguments);

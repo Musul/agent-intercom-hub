@@ -64,3 +64,35 @@ export async function tool(base: string, key: string, session: string | undefine
   if (body.error) return { ok: false, data: body.error };
   return { ok: !body.result.isError, data: body.result.isError ? body.result.structuredContent.error : body.result.structuredContent };
 }
+
+/** Igual que `tool`, con cabeceras extra (p. ej. X-Intercom-Set-Token). */
+export async function toolX(
+  base: string, key: string, session: string | undefined, extra: Record<string, string>, name: string, args: Record<string, unknown> = {},
+): Promise<ToolResult> {
+  const res = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { ...auth(key, session), ...extra },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const body: any = await res.json();
+  if (body.error) {
+    if (typeof body.error === 'string') return { ok: false, data: { code: body.error, message: body.message, status: res.status } };
+    return { ok: false, data: body.error };
+  }
+  return { ok: !body.result.isError, data: body.result.isError ? body.result.structuredContent.error : body.result.structuredContent };
+}
+
+/** Llama a una herramienta por el espejo REST con cabeceras extra. */
+export async function restTool(
+  base: string, key: string, session: string | undefined, extra: Record<string, string>, name: string, args: Record<string, unknown> = {},
+): Promise<{ status: number; ok: boolean; result?: any; error?: any }> {
+  const res = await fetch(`${base}/v1/tools/${name}`, {
+    method: 'POST',
+    headers: { ...auth(key, session), ...extra },
+    body: JSON.stringify(args),
+  });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const body: any = await res.json();
+  return { status: res.status, ok: body.ok === true, ...(body.ok === true ? { result: body.result } : { error: body.error }) };
+}

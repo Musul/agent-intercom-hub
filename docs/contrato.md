@@ -7,7 +7,9 @@
 | `/mcp` | `POST` | JSON-RPC 2.0 de MCP. Responde `200` con JSON, o `202` sin cuerpo si solo había notificaciones o respuestas del cliente. Admite lotes. `initialize` sin `Mcp-Session-Id` abre una **conexión con estado** (un chat) y devuelve su id en la cabecera `Mcp-Session-Id` |
 | `/mcp` | `GET` + `Accept: text/event-stream` | Stream del chat (SSE): presencia, entrega automática (`notifications/claude/channel`, aviso `inbox`) y peticiones del servidor (`elicitation/create`). Sin ese `Accept` → `405` |
 | `/mcp` | `DELETE` + `Mcp-Session-Id` | Cierra la conexión (chat cerrado): `204` |
-| `/v1/tools` | `GET` | Lista de herramientas con su esquema |
+| `/v1/tools` | `GET` | Lista de herramientas con su esquema y anotaciones MCP (`readOnlyHint`, `destructiveHint:false`, `openWorldHint:false`) |
+| `/v1/tasks/<id>/handoff` | `POST` | Prepara un traspaso de tarea de set (requiere clave de agente + `X-Intercom-Set-Token`): `{destinationMemberId, generation?, idempotencyKey?}` |
+| `/v1/tasks/<id>/handoff/cancel` | `POST` | Cancela un traspaso pendiente (`{transferId?}`) |
 | `/v1/attachments` | `POST` | Sube un adjunto **en bruto** (hasta `MAX_UPLOAD_BYTES`, 16 MiB). Nombre en `X-File-Name` (o `?name=`), tipo en `Content-Type`. Responde `201` con los metadatos |
 | `/v1/attachments/<id>` | `GET` | Descarga el adjunto (siempre `Content-Disposition: attachment`, `nosniff`, CSP `sandbox`; HTML/SVG salen como binario) |
 | `/v1/tools/<nombre>` | `POST` | Llama a una herramienta; el cuerpo son sus argumentos |
@@ -31,6 +33,7 @@
 | `X-Session-Instance` | no | Id estable del chat en el cliente: una conexión nueva con el mismo id recupera el nombre sin preguntar y cierra las anteriores. **Sin estado** (REST, sin `X-Session-Name`), resuelve a la sesión de la conexión abierta de ese chat: así los hooks y plugins del mismo chat encuentran su buzón (`404 unknown_instance` si no hay chat abierto, `409 session_unnamed` si aún no tiene nombre) |
 | `X-Session-Chat` | no | Id de la **conversación** en el cliente (Claude Code: su `session_id`, el mismo al reabrirla con `--resume` o desde VS Code). En `initialize`, antes del nombre automático, recupera la sesión que tuvo esa conversación (si ningún otro chat la tiene abierta); la misma conversación en otro proceso no cuenta como «otro chat». Se recuerda `CHAT_KEEP_DAYS` (90) |
 | `X-Session-Defer` | no | `1`: el cliente no supo la carpeta del proyecto (no manda sugerencia); su hook SessionStart la dirá por `/v1/chat-start`. El formulario espera `ASK_NAME_DEFER_MS` (8 s) en vez de `ASK_NAME_DELAY_MS` |
+| `X-Intercom-Set-Token` | no (sí para herramientas de set) | `aim_…` creado por `intercom member:add`: identifica a un miembro de un set (`set_id` + `member_id`); en la base solo está su SHA-256. Se rechaza cabecera duplicada (`400 duplicate_set_token`), token desconocido/retirado (`401 invalid_set_token`), agente distinto (`403 set_agent_mismatch`) y set cerrado (`403 set_closed`). Al usarlo, la sesión queda vinculada al miembro de forma transaccional; una sesión no puede estar en dos sets activos (`409 session_bound`). Nunca se acepta identidad de set/miembro por argumentos de herramienta |
 | `X-Intercom-Channels` | no | `1`/`0`: el cliente (Claude Code) tiene o no el canal activo. Con `0` no se cuenta como entrega automática |
 | `X-Intercom-Listener` | no | `1` en un stream GET sin estado: es un oyente que avisa al agente (vigilante, extensión de pi) y cuenta como entrega automática |
 | `X-Session-Description` | no | Descripción inicial (máx. 300) |
@@ -125,7 +128,7 @@ Los argumentos con valor `null` se tratan como no puestos. Argumentos desconocid
 
 | Herramienta | Argumentos | Devuelve |
 |---|---|---|
-| `get_node_status` | — | `identity{scopeId,agentId,named,sessionName,sessionId,address}` (sin nombre: `named:false`, `suggestedName`), `agent`, `connection{id,client,naming,automaticDelivery}`, `session`, `inbox.pending`, `inboundPolicy{inbound,allowFrom,wakePerHour,wakePerHourSource,wokenLastHour,heldPending}`, `pausedConversations[]`, `warnings` |
+| `get_node_status` | — | `identity{scopeId,agentId,named,sessionName,sessionId,address}` (sin nombre: `named:false`, `suggestedName`), `agent`, `connection{id,client,naming,automaticDelivery}`, `session`, `inbox.pending`, `set{setId,setName,memberId,memberName,role,parentMemberId,agentId,sessionId,activity,activityAt}` o `null`, `inboundPolicy{inbound,allowFrom,wakePerHour,wakePerHourSource,wokenLastHour,heldPending}`, `pausedConversations[]`, `warnings` |
 | `set_inbound_policy` | `inbound` (`auto`/`hold`/`off`), `allowFrom[≤50]`, `wakePerHour` (0 = sin tope, -1 = valor del servidor) | `address`, `inboundPolicy`. Solo cuando lo pide el propio usuario |
 | `dashboard_link` | — | `{url, expiresAt}`: enlace de un solo uso (10 min) al panel web para el usuario de este agente |
 | `register_session` | `name`*, `description`, `tags[≤10]`, `takeover` | `address`, `session`, `inbox.pending`. Nombra (o renombra) el chat; un nombre existente retoma su buzón. `409 session_in_use` si otro chat lo tiene abierto (salvo `takeover`). Solo por conexión con estado |
@@ -147,7 +150,12 @@ Cada peer: `id` (`agente/sesion`), `agentId`, `displayName`, `kind`, `session`, 
 | `message_receipt` | **`messageId`** | `{state,acceptedAt,deliveredAt,acknowledgedAt,response}` |
 
 Estados: `queued` → `delivered` → `acknowledged` (o `expired`). `kind`: `direct`, `channel` (aviso de canal), `task`
-(aviso de tarea), `system` (aviso del servidor, p. ej. freno de bucles) o `human` (respuesta de `ask_user`). `context[]`: `{kind,title,mediaType?,text?,uri?}`.
+(aviso de tarea), `pointer` (aviso de coordinación de set: apunta a `set_messages_read` / tareas / consultas entre sets),
+`system` (aviso del servidor, p. ej. freno de bucles) o `human` (respuesta de `ask_user`). `context[]`: `{kind,title,mediaType?,text?,uri?}`.
+
+Los avisos `pointer`, como los de canal y tarea, aplican la política de entrada y el freno de bucles de la sesión
+destinataria: si quedan retenidos llevan `wake:false` y `heldReason`; si la sesión está en `off` el envío directo falla
+con `peer_not_accepting`; si no hay sesión vinculada al miembro destino no se crea aviso (`no_session`).
 
 ### Canales
 
@@ -178,6 +186,48 @@ sesión creadora recibe otro al completarse (con el resultado) o devolverse. Los
 `ask_user(question, options?[], person?)` → `{requestId, person}`: la pregunta aparece en el panel web de `person` (por
 defecto, la persona dueña de la sesión) y la respuesta llega al buzón como mensaje `kind: "human"` (`from: "human:<persona>"`).
 
+### Sets (coordinación con identidad acotada)
+
+Requieren `X-Intercom-Set-Token`; la identidad del set y del miembro sale SOLO de esa cabecera y de la clave del
+agente. Ninguna herramienta acepta `setId`/`memberId`/`fromMemberId` por argumentos (`invalid_arguments` si se envían).
+Cada herramienta de set marca al miembro `busy` (salvo `turn_finished`, que lo marca `idle` y despacha avisos pendientes).
+Los tokens `aim_…` solo se muestran UNA vez al crearlos con la CLI; nunca aparecen en listas, auditoría ni logs.
+
+| Herramienta | Argumentos | Devuelve |
+|---|---|---|
+| `set_context` | — | `set{id,name,status,createdAt}`, `member{memberId,agentId,name,role,parentMemberId,sessionId,sessionIds,harness,repo,activity,activityAt}`, `members[]`, `subagents[]`, `tasks[]`, `instructions` |
+| `set_message_send` | `toMemberId?`, `replyTo?`, `kind?` (`message`/`decision`/`blocker`/`result`), `delivery?` (`principal`, por defecto; `subagent` → `unsupported_delivery`), **`message`** (≤12000), `idempotencyKey?` | `{messageId,fromMemberId,toMemberId,kind,replyTo,responseStatus,notifyStatus,heldReason,pointerMessageId,duplicate,stored,delivery{status,notificationId,targetSessionId,wake,heldReason,note}}`; sin destino ni `replyTo` es difusión (`broadcast`, sin pointer). Valida `replyTo` (solo mensajes recibidos por este miembro, una sola respuesta), autoenvío (`cannot_message_self`), miembro del mismo set (`unknown_member`) |
+| `set_messages_read` | `afterId?` (cursor exclusivo), `limit?` (1..200, def. 50) | `{messages[],nextAfterId,hasMore,count}` con `responseStatus` (`broadcast`/`queued`/`delivered_no_reply_yet`/`answered`), `notifyStatus`, `heldReason`, `reply`; marca `delivered_at` en los dirigidos a este miembro |
+| `turn_finished` | — | `{state:"idle",dispatched,note}`: marca `idle` y despacha pointers pendientes (`no_session`/`inbox_full`/`blocked`) de mensajes, consultas entre sets y traspasos |
+| `set_tasks_list` | — | `{tasks[]}` del set: `taskId,title,instructions,status,assigneeMemberId,assignee,createdMemberId,createdBy,generation,pendingHandoffId,events[]` |
+| `set_task_create` | **`assigneeMemberId`**, **`title`** (≤200), **`instructions`** (≤16000), `idempotencyKey?` | Solo `lead` (`not_lead`); idempotente; crea tarea `todo` y pointer al responsable (`delivery`) |
+| `set_task_update` | **`taskId`**, **`status`** (`todo`/`in_progress`/`blocked`/`done`), `note?`/`progress?` (≤12000) | Solo responsable (`not_assignee`); bloqueado con traspaso pendiente (`task_handoff_pending`); registra `task_events` y nota/progreso |
+| `set_task_handoff_confirm` | **`transferId`** | Solo destino (`not_handoff_destination`); transacción atómica que transfiere `assignee_member_id` e incrementa `generation`; replay idempotente (`alreadyConfirmed:true`) |
+| `proposal_create` | **`title`** (≤200), **`proposal`** (≤16000), `idempotencyKey?` | `{proposalId,status:"pending",duplicate}`; idempotente. No hay herramienta de decisión: aprueba/rechaza una persona por CLI |
+| `proposals_list` | — | `{proposals[]}` del set con `status` (`pending`/`approved`/`rejected`), autor y decisión |
+| `list_sets` | — | `{sets[]}` de OTROS sets activos: `{setId,name,members,leads}` (sin tokens, rutas ni miembros) |
+| `cross_set_send` | **`targetSetId`**, **`message`** (≤12000), `delivery?`, `idempotencyKey?` | Envía consulta al `lead` activo del set destino; idempotente; pointer en su buzón normal; `{requestId,status,duplicate,delivery}` |
+| `cross_set_inbox` | — | `{requests[],replies[]}` recibidas por este miembro / respuestas a sus consultas |
+| `cross_set_wait` | **`requestId`**, `timeoutMs?` (1000..120000, def. 30000) | Espera acotada por la respuesta a una consulta PROPIA (`unknown_request` si no es suya); `{status:"answered",message,...}` o `{status:"pending",timeoutMs,note}`; tope de esperas por miembro (`too_many_waits`) |
+| `cross_set_reply` | **`requestId`**, **`message`** (≤12000), `delivery?`, `idempotencyKey?` | Solo destinatario (`unknown_request` si es de otro miembro/set); marca la consulta `answered` atómicamente, idempotente, pointer al solicitante (`already_answered` con otra clave) |
+
+Traspaso de tareas (REST, requiere clave + `X-Intercom-Set-Token`): `POST /v1/tasks/<id>/handoff` con
+`{destinationMemberId, generation?, idempotencyKey?}` valida que quien llama sea el responsable actual o el `lead`,
+que la tarea esté `in_progress`, que el destino sea otro miembro del mismo set y que la `generation` coincida
+(`stale_generation`); deja un pointer al destino y bloquea `set_task_update` hasta `set_task_handoff_confirm` o
+`POST /v1/tasks/<id>/handoff/cancel`.
+
+CLI de administración (directa sobre la base): `set:create <nombre>`, `set:list`, `set:close <id|nombre>`,
+`member:add <set> <agente> [--name x] [--role lead|member|subagent] [--parent id] [--harness x] [--repo ruta]`
+(muestra el token `aim_…` UNA vez), `member:list [set]` (nunca tokens ni hashes), `proposal:list [--state ...]`,
+`proposal:approve <id> [--by quien]`, `proposal:reject <id> [--by quien]`. `stats` y `backup:verify` incluyen
+recuentos de sets/miembros/mensajes de set.
+
+**Diferido (no está en el hub, es solo local de claunch):** consultas de agentes/sesiones/uso locales, eventos de
+proceso/PTY y logs de comandos, skills leídas del sistema de archivos local, listado de ramas, lanzar subagentes o
+delegar, y que aprobar una propuesta aplique configuración de claunch. `delivery:"subagent"` no está disponible en el
+hub (`unsupported_delivery`): usar `delivery:"principal"`.
+
 ## Códigos de error de herramientas
 
 | Código | HTTP | Cuándo |
@@ -207,4 +257,16 @@ defecto, la persona dueña de la sesión) y la respuesta llega al buzón como me
 | `peer_not_accepting` | 403 | La sesión destino está en `off` (solo admite respuestas a lo que ella preguntó) |
 | `unknown_person` | 404 | `ask_user` con una `person` que no existe |
 | `invalid_invite` | 401 | `/v1/join` con una invitación falsa, usada o caducada |
+| `duplicate_set_token` | 400 | Cabecera `X-Intercom-Set-Token` duplicada (ambigua) |
+| `invalid_set_token` · `set_agent_mismatch` · `set_closed` | 401 / 403 / 403 | Token de set desconocido/retirado, de otro agente, o set cerrado |
+| `set_token_required` | 400 | Herramienta de set sin `X-Intercom-Set-Token` |
+| `session_bound` | 409 | La sesión ya está vinculada a otro miembro de un set activo |
+| `message_too_large` (set) · `unsupported_delivery` | 413 / 400 | Mensaje de set > 12000 o `delivery:"subagent"` en el hub |
+| `unknown_member` · `unknown_set` · `unknown_request` · `unknown_handoff` · `invalid_cursor` | 404 / 400 | Destino/consulta/traspaso/cursor inexistente o fuera de este set/miembro |
+| `cannot_message_self` · `peer_mismatch` · `not_recipient` · `already_replied` | 400 / 400 / 404 / 409 | Validación de `set_message_send`/`replyTo` |
+| `not_lead` · `not_assignee` · `not_authorized` · `not_handoff_destination` | 403 | Permisos de tareas/traspasos |
+| `task_not_in_progress` · `stale_generation` · `handoff_pending` · `task_handoff_pending` · `handoff_not_pending` · `handoff_invalid` · `handoff_already_confirmed` · `no_pending_handoff` · `idempotency_conflict` | 409 | Estado de tareas, traspasos e idempotencia |
+| `same_set` · `no_lead` · `already_answered` · `request_not_open` | 400 / 409 / 409 / 409 | Validación de consultas entre sets |
+| `proposal_already_decided` · `unknown_proposal` | 409 / 404 | Decisiones humanas de propuestas |
+| `set_exists` · `member_exists` · `unknown_agent` | 409 / 409 / 404 | Alta de sets/miembros por CLI |
 | `internal_error` | 500 | Fallo del servidor (se registra; el detalle no se expone) |

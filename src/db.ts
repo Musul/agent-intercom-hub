@@ -264,6 +264,153 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (agent_id, chat)
   );
   `,
+  // 6: sets con identidad propia (token por miembro), mensajes internos, tareas asignadas con traspaso atómico,
+  //    propuestas y consultas entre sets. Las tareas antiguas (set_id NULL) siguen funcionando como hasta ahora.
+  `
+  CREATE TABLE sets (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE,
+    status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','closed')),
+    created_at INTEGER NOT NULL,
+    closed_at  INTEGER
+  );
+
+  CREATE TABLE set_members (
+    id               TEXT PRIMARY KEY,
+    set_id           TEXT NOT NULL REFERENCES sets(id),
+    agent_id         TEXT NOT NULL REFERENCES agents(id),
+    name             TEXT NOT NULL,
+    role             TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('lead','member','subagent')),
+    parent_member_id TEXT REFERENCES set_members(id),
+    token_hash       TEXT NOT NULL UNIQUE,
+    ordinal          INTEGER NOT NULL,
+    session_id       TEXT REFERENCES sessions(id),
+    harness          TEXT,
+    repo             TEXT,
+    activity         TEXT NOT NULL DEFAULT 'idle',
+    activity_at      INTEGER NOT NULL,
+    retired_at       INTEGER,
+    created_at       INTEGER NOT NULL,
+    UNIQUE (set_id, ordinal),
+    UNIQUE (set_id, name)
+  );
+  CREATE INDEX set_members_set ON set_members (set_id, ordinal, id);
+
+  CREATE TABLE set_member_sessions (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+    set_id     TEXT NOT NULL REFERENCES sets(id),
+    member_id  TEXT NOT NULL REFERENCES set_members(id),
+    linked_at  INTEGER NOT NULL
+  );
+  CREATE INDEX set_member_sessions_member ON set_member_sessions (set_id, member_id, linked_at);
+
+  CREATE TABLE set_messages (
+    id                  TEXT PRIMARY KEY,
+    set_id              TEXT NOT NULL REFERENCES sets(id),
+    sender_member_id    TEXT NOT NULL REFERENCES set_members(id),
+    recipient_member_id TEXT REFERENCES set_members(id),
+    reply_to            TEXT REFERENCES set_messages(id),
+    kind                TEXT NOT NULL DEFAULT 'message',
+    body                TEXT NOT NULL,
+    idempotency_key     TEXT,
+    created_at          INTEGER NOT NULL,
+    delivered_at        INTEGER,
+    notified_at         INTEGER,
+    notify_status       TEXT,
+    held_reason         TEXT,
+    pointer_message_id  TEXT,
+    pointer_session_id  TEXT,
+    UNIQUE (set_id, sender_member_id, idempotency_key)
+  );
+  CREATE INDEX set_messages_set ON set_messages (set_id, created_at, id);
+  CREATE INDEX set_messages_recipient ON set_messages (set_id, recipient_member_id, delivered_at);
+
+  CREATE TABLE set_requests (
+    id              TEXT PRIMARY KEY,
+    from_set_id     TEXT NOT NULL REFERENCES sets(id),
+    from_member_id  TEXT NOT NULL REFERENCES set_members(id),
+    to_set_id       TEXT NOT NULL REFERENCES sets(id),
+    to_member_id    TEXT NOT NULL REFERENCES set_members(id),
+    reply_to        TEXT REFERENCES set_requests(id),
+    body            TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending',
+    delivery_mode   TEXT NOT NULL DEFAULT 'principal',
+    idempotency_key TEXT,
+    notify_status   TEXT,
+    held_reason     TEXT,
+    notification_id TEXT,
+    notified_at     INTEGER,
+    created_at      INTEGER NOT NULL,
+    answered_at     INTEGER,
+    UNIQUE (from_set_id, from_member_id, idempotency_key)
+  );
+  CREATE INDEX set_requests_inbox ON set_requests (to_set_id, to_member_id, status, created_at);
+  CREATE INDEX set_requests_reply ON set_requests (reply_to);
+
+  CREATE TABLE proposals (
+    id                TEXT PRIMARY KEY,
+    set_id            TEXT NOT NULL REFERENCES sets(id),
+    author_member_id  TEXT NOT NULL REFERENCES set_members(id),
+    idempotency_key   TEXT,
+    kind              TEXT NOT NULL DEFAULT 'change',
+    title             TEXT NOT NULL,
+    body              TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+    decided_by        TEXT,
+    decided_at        INTEGER,
+    created_at        INTEGER NOT NULL,
+    UNIQUE (set_id, author_member_id, idempotency_key)
+  );
+  CREATE INDEX proposals_set ON proposals (set_id, created_at);
+
+  ALTER TABLE tasks ADD COLUMN set_id TEXT REFERENCES sets(id);
+  ALTER TABLE tasks ADD COLUMN assignee_member_id TEXT REFERENCES set_members(id);
+  ALTER TABLE tasks ADD COLUMN created_member_id TEXT REFERENCES set_members(id);
+  ALTER TABLE tasks ADD COLUMN instructions TEXT;
+  ALTER TABLE tasks ADD COLUMN status TEXT;
+  ALTER TABLE tasks ADD COLUMN idempotency_key TEXT;
+  ALTER TABLE tasks ADD COLUMN updated_at INTEGER;
+  ALTER TABLE tasks ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;
+  CREATE UNIQUE INDEX tasks_set_idempotency ON tasks (set_id, idempotency_key) WHERE set_id IS NOT NULL AND idempotency_key IS NOT NULL;
+  CREATE INDEX tasks_set ON tasks (set_id, status, created_at);
+
+  CREATE TABLE task_events (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    set_id           TEXT NOT NULL REFERENCES sets(id),
+    task_id          TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    actor_kind       TEXT NOT NULL CHECK (actor_kind IN ('agent','user')),
+    actor_member_id  TEXT,
+    event_kind       TEXT NOT NULL DEFAULT 'status',
+    old_status       TEXT,
+    new_status       TEXT,
+    old_assignee_id  TEXT,
+    new_assignee_id  TEXT,
+    note             TEXT,
+    created_at       INTEGER NOT NULL
+  );
+  CREATE INDEX task_events_history ON task_events (set_id, task_id, id);
+
+  CREATE TABLE task_handoffs (
+    id                    TEXT PRIMARY KEY,
+    set_id                TEXT NOT NULL REFERENCES sets(id),
+    task_id               TEXT NOT NULL REFERENCES tasks(id),
+    source_member_id      TEXT NOT NULL REFERENCES set_members(id),
+    destination_member_id TEXT NOT NULL REFERENCES set_members(id),
+    source_session_id     TEXT,
+    generation            INTEGER NOT NULL,
+    idempotency_key       TEXT,
+    status                TEXT NOT NULL DEFAULT 'awaiting_confirmation' CHECK (status IN ('awaiting_confirmation','confirmed','cancelled')),
+    notification_id       TEXT,
+    notify_status         TEXT,
+    held_reason           TEXT,
+    created_at            INTEGER NOT NULL,
+    updated_at            INTEGER NOT NULL,
+    confirmed_at          INTEGER,
+    UNIQUE (set_id, task_id, idempotency_key),
+    UNIQUE (set_id, task_id, generation)
+  );
+  CREATE UNIQUE INDEX task_handoffs_one_pending ON task_handoffs (task_id) WHERE status = 'awaiting_confirmation';
+  `,
 ];
 
 /** Versión de esquema que conoce este servidor (una copia más nueva no se restaura). */

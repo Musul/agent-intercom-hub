@@ -97,6 +97,13 @@ function mkKey(c, id, ...extra) {
   allKeys.push(key);
   return key;
 }
+const mkSet = (c, name) => cli(c, 'set:create', name).match(/set_[0-9a-f]{24}/)[0];
+function mkMember(c, set, name, agent, role = 'member', ...extra) {
+  const out = cli(c, 'member:add', set, agent, '--role', role, '--name', name, ...extra);
+  const id = out.match(/mem_[0-9a-f]{24}/)[0];
+  const token = out.match(/aim_[A-Za-z0-9_-]{20,}/)[0];
+  return { id, token };
+}
 
 async function api(port, key, session, tool, args = {}, headers = {}) {
   const res = await fetch(`http://127.0.0.1:${port}/v1/tools/${tool}`, {
@@ -501,12 +508,16 @@ try {
       assert(last === 507, `último estado ${last}`);
       assert(okOf(await api(P, alice, 'a', 'list_peers')), 'el servicio dejó de responder tras llenarse');
     });
-    await check('inundación de mensajes: 300 a un buzón con tope 200 → 200 entran, 100 inbox_full', async () => {
+    await check('inundación de mensajes: 300 a un buzón con tope 200 → tope respetado y inbox_full el resto', async () => {
       await api(P, bob, 'inundado', 'get_node_status');
       const rs = await pool(20, Array.from({ length: 300 }, (_, i) => async () => api(P, mallory, 's0', 'message_peer', { peer: 'bob/inundado', message: `f${i}`, idempotencyKey: `fl${i}` })));
       const ok = rs.filter(okOf).length;
       const full = rs.filter((r) => codeOf(r) === 'inbox_full').length;
-      assert(ok === 200 && full === 100, `ok=${ok} inbox_full=${full}`);
+      // El freno de bucles añade un aviso `system` al buzón al pausar la pareja: ocupa 1 de los 200 huecos.
+      assert(ok + full === 300 && full >= 100 && ok <= 200, `ok=${ok} inbox_full=${full}`);
+      const st = await api(P, bob, 'inundado', 'get_node_status');
+      assert(st.json.result.inbox.pending === 200, `pendientes=${st.json.result.inbox.pending}`);
+      return `ok=${ok} inbox_full=${full}; pendientes=200/200`;
     });
     await check('inundación por canal con 20 suscriptores: ningún buzón pasa de su tope (200) y el post sigue registrándose', async () => {
       await api(P, alice, 'a', 'create_channel', { name: 'ruido' });
@@ -524,7 +535,7 @@ try {
       assert(omitidos > 0, 'nunca se omitió ningún aviso aunque los buzones se llenaron');
       return `máximo por buzón ${Math.max(...pendientes)}/200; ${omitidos} posts con avisos omitidos`;
     });
-    await check('SSE: 12 streams de una sesión → 3 abiertos, el resto 429; y 60 sesiones×3 no tumban nada', async () => {
+    await check('SSE: 12 streams de una sesión → 5 abiertos (MAX_STREAMS_PER_SESSION), el resto 429; y 60 sesiones×3 no tumban nada', async () => {
       const open = (key, name) => new Promise((resolve) => {
         const s = net.connect(P, '127.0.0.1');
         let d = '';
@@ -533,7 +544,7 @@ try {
         s.on('error', () => resolve({ s, status: 0 }));
       });
       const one = await Promise.all(Array.from({ length: 12 }, () => open(alice, 'streams')));
-      assert(one.filter((x) => x.status === 200).length === 3 && one.filter((x) => x.status === 429).length === 9, `estados ${one.map((x) => x.status).join(',')}`);
+      assert(one.filter((x) => x.status === 200).length === 5 && one.filter((x) => x.status === 429).length === 7, `estados ${one.map((x) => x.status).join(',')}`);
       one.forEach((x) => x.s.destroy());
       const streamer = mkAgent(MAIN, 'streamer');
       const many = await Promise.all(Array.from({ length: 60 }, (_, i) => open(streamer, `st${i % 20}`)));
@@ -615,11 +626,11 @@ try {
       const ids = new Set();
       for (let page = 0; page < 5; page++) {
         const r = (await api(P, fb, 'idem', 'check_inbox', { limit: 100 })).json.result.messages;
-        r.forEach((m) => ids.add(m.id));
+        r.filter((m) => m.kind === 'direct').forEach((m) => ids.add(m.id));
         await api(P, fb, 'idem', 'acknowledge_messages', { messageIds: r.map((m) => m.id) });
         if (!r.length) break;
       }
-      assert(ids.size === 150, `${ids.size} mensajes únicos`);
+      assert(ids.size === 150, `${ids.size} mensajes directos únicos`);
     });
     await check('orden FIFO por emisor: 120 mensajes consecutivos llegan en orden', async () => {
       await api(P, fb, 'orden', 'get_node_status');
@@ -627,7 +638,7 @@ try {
       const got = [];
       for (let p = 0; p < 4; p++) {
         const r = (await api(P, fb, 'orden', 'check_inbox', { limit: 100 })).json.result.messages;
-        got.push(...r.map((m) => Number(m.body)));
+        got.push(...r.filter((m) => m.kind === 'direct').map((m) => Number(m.body)));
         await api(P, fb, 'orden', 'acknowledge_messages', { messageIds: r.map((m) => m.id) });
       }
       assert(got.length === 120 && got.every((v, i) => v === i), 'orden roto o mensajes perdidos');
@@ -764,6 +775,196 @@ try {
       const code = inspect(MAIN, '{{.State.ExitCode}}');
       assert(code === '0' && took < 8000, `código ${code} en ${took} ms`);
       return `código ${code} en ${took} ms`;
+    });
+  }
+
+  // ═════════════════════════ H. SETS: IDENTIDAD, IDOR, HANDOFF Y ESPERAS ═════════════════════════
+  if (want('H')) {
+    group('H', 'Sets: token acotado, IDOR, traspaso concurrente y esperas');
+    if (inspect(MAIN, '{{.State.Running}}') !== 'true') {
+      docker(['start', MAIN]);
+      await waitHealthy(P);
+    }
+    const hlead = mkAgent(MAIN, 'hlead');
+    const hmember = mkAgent(MAIN, 'hmember');
+    const hlead2 = mkAgent(MAIN, 'hlead2');
+    const hmember2 = mkAgent(MAIN, 'hmember2');
+    const hclosedAgent = mkAgent(MAIN, 'hclosed');
+    const hset1 = mkSet(MAIN, 'adv-h1');
+    const hset2 = mkSet(MAIN, 'adv-h2');
+    const hsetClosed = mkSet(MAIN, 'adv-hclosed');
+    const lead1 = mkMember(MAIN, hset1, 'lead1', 'hlead', 'lead', '--repo', '/ruta/privada/h1');
+    const mem1 = mkMember(MAIN, hset1, 'mem1', 'hmember', 'member');
+    const lead2 = mkMember(MAIN, hset2, 'lead2', 'hlead2', 'lead', '--repo', 'C:\\secreto\\h2');
+    const mem2 = mkMember(MAIN, hset2, 'mem2', 'hmember2', 'member');
+    const closedLead = mkMember(MAIN, hsetClosed, 'closedLead', 'hclosed', 'lead');
+    const setTokens = [lead1.token, mem1.token, lead2.token, mem2.token, closedLead.token];
+    const S = (key, session, token, toolName, args = {}) => api(P, key, session, toolName, args, token ? { 'X-Intercom-Set-Token': token } : {});
+    const codeS = (r) => r.json?.error?.code ?? r.json?.error;
+
+    await check('herramientas de set: exigen token, rechazan identidad suplantada y argumentos extra', async () => {
+      for (const [toolName, args] of [
+        ['set_context', {}], ['set_message_send', { message: 'x' }], ['set_tasks_list', {}], ['list_sets', {}],
+      ]) {
+        const r = await S(hlead, 'l1', null, toolName, args);
+        assert(codeS(r) === 'set_token_required', `${toolName} sin token → ${r.status} ${codeS(r)}`);
+      }
+      const okCtx = await S(hlead, 'l1', lead1.token, 'set_context');
+      assert(okOf(okCtx), `set_context válido falló: ${okCtx.status} ${okCtx.text.slice(0, 160)}`);
+      for (const [toolName, args] of [
+        ['set_context', { setId: hset2 }],
+        ['set_tasks_list', { setId: hset2 }],
+        ['list_sets', { memberId: mem1.id }],
+      ]) {
+        assert(codeS(await S(hlead, 'l1', lead1.token, toolName, args)) === 'invalid_arguments', `${toolName} aceptó identidad extra`);
+      }
+      for (const [toolName, args] of [
+        ['set_message_send', { toMemberId: mem1.id, fromMemberId: lead1.id, message: 'x' }],
+        ['set_messages_read', { memberId: mem1.id }],
+        ['set_task_create', { assigneeMemberId: mem1.id, title: 't', instructions: 'i', createdMemberId: lead1.id }],
+        ['cross_set_send', { targetSetId: hset2, message: 'x', fromSetId: hset2 }],
+        ['cross_set_wait', { requestId: 'req_x', memberId: mem1.id }],
+      ]) {
+        assert(codeS(await S(hlead, 'l1', lead1.token, toolName, args)) === 'invalid_arguments', `${toolName} aceptó identidad por argumentos`);
+      }
+      await S(hlead2, 'l2', lead2.token, 'set_context');
+      await S(hmember, 'm1', mem1.token, 'set_context');
+      await S(hmember2, 'm2', mem2.token, 'set_context');
+    });
+
+    await check('token desconocido, de otro agente, duplicado o de set cerrado → rechazado sin filtrar', async () => {
+      for (const bad of ['aim_' + 'x'.repeat(32), 'basura']) {
+        const r = await S(hlead, 'l1', bad, 'set_context');
+        assert(r.status === 401 && codeS(r) === 'invalid_set_token', `token ${bad.slice(0, 10)} → ${r.status} ${codeS(r)}`);
+      }
+      const mismatch = await S(hlead, 'l1', lead2.token, 'set_context');
+      assert(mismatch.status === 403 && codeS(mismatch) === 'set_agent_mismatch', `mismatch → ${mismatch.status} ${codeS(mismatch)}`);
+      const dup = await raw(P, rawReq('POST', '/v1/tools/set_context', {
+        Authorization: `Bearer ${hlead}`, 'X-Session-Name': 'l1', 'Content-Type': 'application/json',
+        'X-Intercom-Set-Token': `${lead1.token}\r\nX-Intercom-Set-Token: ${mem1.token}`,
+      }, '{}'));
+      assert(dup.status === 400, `cabecera duplicada → ${dup.status}`);
+      assert(!dup.data.includes(lead1.token), 'la respuesta refleja el token');
+      cli(MAIN, 'set:close', hsetClosed);
+      const closed = await S(hclosedAgent, 'c1', closedLead.token, 'set_context');
+      assert(closed.status === 403 && codeS(closed) === 'set_closed', `set cerrado → ${closed.status} ${codeS(closed)}`);
+      await alive(P);
+    });
+
+    await check('IDOR entre sets/miembros: destinos, tareas, consultas y esperas ajenas → 404 sin efecto', async () => {
+      const crossSend = await S(hlead, 'l1', lead1.token, 'set_message_send', { toMemberId: mem2.id, message: 'IDOR-SECRETO-XSET' });
+      assert(crossSend.status === 404 && codeS(crossSend) === 'unknown_member', `destino de otro set → ${crossSend.status} ${codeS(crossSend)}`);
+      const read2 = await S(hlead2, 'l2', lead2.token, 'set_messages_read');
+      assert(!read2.text.includes('IDOR-SECRETO-XSET'), 'otro set leyó el mensaje');
+      const t = await S(hlead, 'l1', lead1.token, 'set_task_create', { assigneeMemberId: mem1.id, title: 'Tarea H', instructions: 'Instrucciones H', idempotencyKey: 'h-task' });
+      assert(okOf(t), `crear tarea falló: ${t.status} ${t.text.slice(0, 160)}`);
+      const taskId = t.json.result.taskId;
+      const list2 = await S(hlead2, 'l2', lead2.token, 'set_tasks_list');
+      assert(!list2.text.includes(taskId), 'otro set ve la tarea');
+      const upd2 = await S(hlead2, 'l2', lead2.token, 'set_task_update', { taskId, status: 'done' });
+      assert(codeS(upd2) === 'unknown_task', `otro set actualizó la tarea: ${codeS(upd2)}`);
+      const updMem2 = await S(hmember2, 'm2', mem2.token, 'set_task_update', { taskId, status: 'in_progress' });
+      assert(codeS(updMem2) === 'unknown_task', `miembro de otro set actualizó la tarea: ${codeS(updMem2)}`);
+      // consulta entre sets: solo el emisor espera y solo el lead destinatario responde
+      const q = await S(hlead, 'l1', lead1.token, 'cross_set_send', { targetSetId: hset2, message: 'consulta-H', idempotencyKey: 'h-q1' });
+      assert(okOf(q), `cross_set_send falló: ${q.status} ${q.text.slice(0, 160)}`);
+      const reqId = q.json.result.requestId;
+      assert((await S(hmember, 'm1', mem1.token, 'cross_set_wait', { requestId: reqId, timeoutMs: 1000 })).status === 404, 'otro miembro pudo esperar consulta ajena');
+      assert(codeS(await S(hmember, 'm1', mem1.token, 'cross_set_reply', { requestId: reqId, message: 'intrusa' })) === 'unknown_request', 'otro miembro respondió consulta ajena');
+      assert(codeS(await S(hlead2, 'l2', lead2.token, 'cross_set_reply', { requestId: 'req_inventado', message: 'x' })) === 'unknown_request', 'reply a consulta inexistente');
+      // tarea asignada a mem1: no puede actualizarla otro miembro del mismo set
+      assert(codeS(await S(hlead2, 'l2', lead2.token, 'set_task_update', { taskId, status: 'in_progress' })) === 'unknown_task');
+      // list_sets no expone rutas ni tokens
+      const ls = await S(hlead, 'l1', lead1.token, 'list_sets');
+      assert(okOf(ls) && !ls.text.includes('privada') && !ls.text.includes('secreto') && !ls.text.includes('aim_'), 'list_sets filtró rutas o tokens');
+      assert(ls.json.result.sets.some((x) => x.setId === hset2), 'list_sets no muestra el otro set activo');
+    });
+
+    await check('handoff: pending bloquea updates y 20 confirmaciones concurrentes → exactamente una gana', async () => {
+      const t = await S(hlead, 'l1', lead1.token, 'set_task_create', { assigneeMemberId: mem1.id, title: 'Carrera handoff', instructions: 'x', idempotencyKey: 'h-task-race' });
+      assert(okOf(t), `crear tarea carrera falló: ${t.status} ${t.text.slice(0, 160)}`);
+      const taskId = t.json.result.taskId;
+      assert(okOf(await S(hmember, 'm1', mem1.token, 'set_task_update', { taskId, status: 'in_progress' })), 'no pasó a in_progress');
+      const noSet = await api(P, hmember, 'm1', 'set_task_update', { taskId, status: 'blocked' });
+      assert(okOf(noSet) === false && codeS(noSet) === 'set_token_required', 'update sin token');
+      const noTokPrep = await fetch(`http://127.0.0.1:${P}/v1/tasks/${taskId}/handoff`, {
+        method: 'POST', headers: { Authorization: `Bearer ${hmember}`, 'X-Session-Name': 'm1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ destinationMemberId: lead1.id }),
+      });
+      assert(noTokPrep.status === 400, `handoff sin token → ${noTokPrep.status}`);
+      const prep = await fetch(`http://127.0.0.1:${P}/v1/tasks/${taskId}/handoff`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${hmember}`, 'X-Session-Name': 'm1', 'Content-Type': 'application/json', 'X-Intercom-Set-Token': mem1.token },
+        body: JSON.stringify({ destinationMemberId: lead1.id, generation: 0, idempotencyKey: 'race-1' }),
+      });
+      const prepBody = await prep.json();
+      assert(prep.status === 200 && prepBody.ok && prepBody.result.status === 'awaiting_confirmation', `preparar handoff: ${prep.status} ${JSON.stringify(prepBody).slice(0, 200)}`);
+      const transferId = prepBody.result.transferId;
+      const blocked = await S(hmember, 'm1', mem1.token, 'set_task_update', { taskId, status: 'blocked' });
+      assert(codeS(blocked) === 'task_handoff_pending', `update con handoff pendiente → ${codeS(blocked)}`);
+      const rs = await pool(20, Array.from({ length: 20 }, () => () => S(hlead, 'l1', lead1.token, 'set_task_handoff_confirm', { transferId })));
+      assert(rs.every(okOf), `alguna confirmación falló: ${rs.find((r) => !okOf(r))?.text.slice(0, 160)}`);
+      const winners = rs.filter((r) => r.json.result.alreadyConfirmed === false);
+      const replays = rs.filter((r) => r.json.result.alreadyConfirmed === true);
+      assert(winners.length === 1 && replays.length === 19, `ganadores=${winners.length} replays=${replays.length}`);
+      assert(rs.every((r) => r.json.result.generation === 1), 'generación incorrecta');
+      const tasks = await S(hlead, 'l1', lead1.token, 'set_tasks_list');
+      const task = tasks.json.result.tasks.find((x) => x.taskId === taskId);
+      assert(task.assigneeMemberId === lead1.id && task.generation === 1, `tarea tras handoff: ${JSON.stringify(task).slice(0, 200)}`);
+      assert(codeS(await S(hmember, 'm1', mem1.token, 'set_task_update', { taskId, status: 'done' })) === 'not_assignee', 'el origen siguió actualizando');
+    });
+
+    await check('abuso de cross_set_wait: 20 esperas del mismo miembro → 5 admitidas, 15 too_many_waits', async () => {
+      const q = await S(hlead, 'l1', lead1.token, 'cross_set_send', { targetSetId: hset2, message: 'espera-H', idempotencyKey: 'h-wait' });
+      assert(okOf(q), 'no se pudo crear la consulta');
+      const reqId = q.json.result.requestId;
+      const rs = await Promise.all(Array.from({ length: 20 }, () => S(hlead, 'l1', lead1.token, 'cross_set_wait', { requestId: reqId, timeoutMs: 1000 })));
+      const tooMany = rs.filter((r) => codeS(r) === 'too_many_waits').length;
+      const pending = rs.filter((r) => okOf(r) && r.json.result.status === 'pending').length;
+      assert(tooMany === 15 && pending === 5, `too_many_waits=${tooMany} pending=${pending}`);
+      const timeoutBad = await S(hlead, 'l1', lead1.token, 'cross_set_wait', { requestId: reqId, timeoutMs: 999 });
+      assert(codeS(timeoutBad) === 'invalid_arguments', 'timeout fuera de rango aceptado');
+      await alive(P);
+    });
+
+    await check('mensajes/consultas gigantes y malformados → 413/400; política hold retiene el pointer', async () => {
+      const before = (await S(hlead, 'l1', lead1.token, 'set_messages_read')).json.result.messages.length;
+      const big = await S(hlead, 'l1', lead1.token, 'set_message_send', { toMemberId: mem1.id, message: 'x'.repeat(12001) });
+      assert(big.status === 413 && codeS(big) === 'message_too_large', `set message grande → ${big.status} ${codeS(big)}`);
+      const bigX = await S(hlead, 'l1', lead1.token, 'cross_set_send', { targetSetId: hset2, message: 'x'.repeat(12001) });
+      assert(bigX.status === 413 && codeS(bigX) === 'message_too_large', `cross message grande → ${bigX.status} ${codeS(bigX)}`);
+      const badJson = await raw(P, rawReq('POST', '/v1/tasks/tsk_aaaaaaaaaaaaaaaaaaaaaaaa/handoff', {
+        Authorization: `Bearer ${hlead}`, 'X-Session-Name': 'l1', 'X-Intercom-Set-Token': lead1.token, 'Content-Type': 'application/json',
+      }, '{'));
+      assert(badJson.status === 400 && badJson.status < 500, `JSON roto en handoff → ${badJson.status}`);
+      const after = (await S(hlead, 'l1', lead1.token, 'set_messages_read')).json.result.messages.length;
+      assert(after === before, 'los mensajes gigantes se guardaron');
+      // hold: el pointer queda retenido (wake=false) pero el mensaje se conserva
+      assert(okOf(await S(hmember, 'm1', mem1.token, 'set_inbound_policy', { inbound: 'hold' })), 'no se pudo poner hold');
+      const held = await S(hlead, 'l1', lead1.token, 'set_message_send', { toMemberId: mem1.id, message: 'hola hold' });
+      assert(okOf(held), `set_message_send falló: ${held.status} ${held.text.slice(0, 160)}`);
+      assert(held.json.result.toMemberId === mem1.id, 'el destino no es mem1');
+      assert(held.json.result.delivery.status === 'held' && held.json.result.delivery.wake === false, `esperaba held: ${JSON.stringify(held.json.result.delivery)}`);
+      await S(hmember, 'm1', mem1.token, 'set_inbound_policy', { inbound: 'auto' });
+      // off: rechaza el envío directo
+      assert(okOf(await S(hmember, 'm1', mem1.token, 'set_inbound_policy', { inbound: 'off' })));
+      const off = await S(hlead, 'l1', lead1.token, 'set_message_send', { toMemberId: mem1.id, message: 'hola off' });
+      assert(off.status === 403 && codeS(off) === 'peer_not_accepting', `off → ${off.status} ${codeS(off)}`);
+      await S(hmember, 'm1', mem1.token, 'set_inbound_policy', { inbound: 'auto' });
+    });
+
+    await check('tokens de set: nunca en listas, auditoría ni logs', async () => {
+      const listOut = cli(MAIN, 'member:list', '--json') + cli(MAIN, 'set:list', '--json');
+      for (const t of setTokens) assert(!listOut.includes(t), 'token de set en member:list/set:list');
+      assert(!/aim_[A-Za-z0-9_-]{20,}/.test(listOut), 'aparece un token aim_ en listas');
+      const auditOut = docker(['exec', MAIN, 'node', '--disable-warning=ExperimentalWarning', '-e',
+        "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync('/data/intercom.db',{readOnly:true});console.log(d.prepare('SELECT detail FROM audit').all().map(r=>r.detail).join('\\n'))"]);
+      for (const t of setTokens) assert(!auditOut.includes(t), 'token de set en auditoría');
+      assert(!/aim_[A-Za-z0-9_-]{20,}/.test(auditOut), 'aparece un token aim_ en auditoría');
+      const logs = docker(['logs', MAIN], { allowFail: true });
+      for (const t of setTokens) assert(!logs.includes(t), 'token de set en logs');
+      assert(!/aim_[A-Za-z0-9_-]{20,}/.test(logs), 'aparece algo con forma de token aim_ en logs');
+      return `${setTokens.length} tokens buscados en listas, auditoría y ${logs.length} bytes de logs`;
     });
   }
 } finally {

@@ -26,7 +26,7 @@
  */
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { agentProcess, ascii, claudeSession, gitInfo, instanceOf, intercomKey, slug } from './intercom-proc.mjs';
+import { agentProcess, ascii, claudeSession, gitInfo, instanceOf, intercomKey, intercomSetToken, slug } from './intercom-proc.mjs';
 
 const env = process.env;
 const proc = agentProcess();
@@ -62,5 +62,8 @@ if (env.INTERCOM_CHANNELS === '1' || env.INTERCOM_CHANNELS === '0') {
   const server = env.CLAUDE_CODE_MCP_SERVER_NAME || 'agent_intercom';
   h['X-Intercom-Channels'] = /--(dangerously-load-development-)?channels\b/.test(proc.cmd) && proc.cmd.includes(`server:${server}`) ? '1' : '0';
 }
+// Identidad de set (claunch la pasa en el entorno al abrir un miembro; nunca se guarda en configs).
+const setToken = intercomSetToken();
+if (setToken) h['X-Intercom-Set-Token'] = setToken;
 
 process.stdout.write(JSON.stringify(h));

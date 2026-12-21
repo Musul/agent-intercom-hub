@@ -7,6 +7,7 @@ import { openDb } from './db.ts';
 import { answerQuestion, listQuestions } from './files.ts';
 import { createInvite, listInvites, revokeInvite } from './invites.ts';
 import { createWebLink, feed } from './web.ts';
+import { addSetMember, closeSet, createSet, decideProposal, listProposalsAdmin, listSetMembers, listSetsAdmin } from './sets.ts';
 import { Hub, all, one } from './store.ts';
 import { ToolError } from './util.ts';
 
@@ -29,6 +30,15 @@ const HELP = `intercom — administración de agent-intercom-hub (opera directam
   invite:list
   invite:revoke <id>
   web:link <agente> [--url https://…]                  enlace de un solo uso (10 min) al panel web
+  set:create <nombre>                                  crea un set de coordinación
+  set:list                                             sets con estado y número de miembros
+  set:close <id|nombre>                                cierra un set (sus tokens dejan de valer)
+  member:add <set> <agente> [--name x] [--role lead|member|subagent] [--parent id] [--harness x] [--repo ruta]
+                                                       añade un miembro y muestra su token aim_… UNA vez
+  member:list [set]                                    miembros del set (nunca muestra tokens)
+  proposal:list [--state pending|approved|rejected]    propuestas de los sets
+  proposal:approve <id> [--by quien]                   decide una propuesta (humano)
+  proposal:reject <id> [--by quien]                    rechaza una propuesta (humano)
   feed [--limit 50] [--follow]                         últimos mensajes entre sesiones (con --follow, en vivo)
   maintenance                                          limpia mensajes cerrados, adjuntos y auditoría antiguos
   backup <archivo>                                     copia consistente y verificada, en caliente (no sobrescribe)
@@ -55,6 +65,10 @@ const { positionals, values } = parseArgs({
     limit: { type: 'string' },
     follow: { type: 'boolean' },
     force: { type: 'boolean' },
+    role: { type: 'string' },
+    parent: { type: 'string' },
+    harness: { type: 'string' },
+    repo: { type: 'string' },
   },
 });
 const [cmd, ...args] = positionals;
@@ -145,6 +159,45 @@ try {
       console.log(`Enlace al panel para ${agentId} (un solo uso, caduca ${l.expiresAt}):\n${l.url}`);
       break;
     }
+    case 'set:create': {
+      const s = createSet(hub, need(args[0], '<nombre>'));
+      console.log(`Set creado: ${s.id} (${s.name}).`);
+      break;
+    }
+    case 'set:list':
+      show(listSetsAdmin(hub));
+      break;
+    case 'set:close': {
+      const r = closeSet(hub, need(args[0], '<id|nombre>'));
+      console.log(r.alreadyClosed ? `El set ${r.set.id} (${r.set.name}) ya estaba cerrado.` : `Set cerrado: ${r.set.id} (${r.set.name}). Sus tokens ya no valen.`);
+      break;
+    }
+    case 'member:add': {
+      const setRef = need(args[0], '<set>');
+      const agentId = need(args[1], '<agente>');
+      const r = addSetMember(hub, setRef, agentId, {
+        ...(values.name ? { name: values.name } : {}),
+        ...(values.role ? { role: values.role } : {}),
+        ...(values.parent ? { parentMemberId: values.parent } : {}),
+        ...(values.harness ? { harness: values.harness } : {}),
+        ...(values.repo ? { repo: values.repo } : {}),
+      });
+      console.log(`Miembro creado (${r.member.id}) en set ${r.set.id} (${r.set.name}) como ${r.member.role}. Guárdalo ahora: el token no se puede volver a ver.\n\n${r.token}\n`);
+      break;
+    }
+    case 'member:list':
+      show(listSetMembers(hub, args[0]));
+      break;
+    case 'proposal:list':
+      show(listProposalsAdmin(hub, values.state));
+      break;
+    case 'proposal:approve':
+    case 'proposal:reject': {
+      const id = need(args[0], '<id>');
+      const r = decideProposal(hub, id, cmd === 'proposal:approve' ? 'approved' : 'rejected', values.by ?? 'cli');
+      console.log(`Propuesta ${r.proposalId}: ${r.status} (por ${r.decidedBy}).`);
+      break;
+    }
     case 'feed': {
       const line = (m: ReturnType<typeof feed>[number]) =>
         `${m.createdAt?.slice(5, 19).replace('T', ' ')}  ${m.from} → ${m.to}  [${m.kindLabel}${m.wake ? '' : ` · retenido: ${m.heldReason ?? '—'}`} · ${m.state}]  ${m.body.replace(/\s+/g, ' ').slice(0, 140)}`;
@@ -199,9 +252,13 @@ try {
         sesiones: one<{ n: number }>(hub.db, 'SELECT COUNT(*) n FROM sessions WHERE retired_at IS NULL')!.n,
         mensajes_pendientes: one<{ n: number }>(hub.db, `SELECT COUNT(*) n FROM messages WHERE state IN ('queued','delivered')`)!.n,
         canales: one<{ n: number }>(hub.db, 'SELECT COUNT(*) n FROM channels')!.n,
-        tareas_abiertas: one<{ n: number }>(hub.db, `SELECT COUNT(*) n FROM tasks WHERE state <> 'done'`)!.n,
+        tareas_abiertas: one<{ n: number }>(hub.db, `SELECT COUNT(*) n FROM tasks WHERE (set_id IS NULL AND state <> 'done') OR (set_id IS NOT NULL AND status <> 'done')`)!.n,
         sesiones_online: one<{ n: number }>(hub.db, 'SELECT COUNT(*) n FROM sessions WHERE retired_at IS NULL AND push_streams > 0')!.n,
         chats_abiertos: one<{ n: number }>(hub.db, 'SELECT COUNT(*) n FROM connections WHERE closed_at IS NULL AND last_seen_at >= ?', Date.now() - hub.cfg.recentMs)!.n,
+        sets_activos: one<{ n: number }>(hub.db, `SELECT COUNT(*) n FROM sets WHERE status = 'active'`)!.n,
+        miembros_set: one<{ n: number }>(hub.db, 'SELECT COUNT(*) n FROM set_members WHERE retired_at IS NULL')!.n,
+        mensajes_set: one<{ n: number }>(hub.db, 'SELECT COUNT(*) n FROM set_messages')!.n,
+        propuestas_pendientes: one<{ n: number }>(hub.db, `SELECT COUNT(*) n FROM proposals WHERE status = 'pending'`)!.n,
       });
       break;
     default:

@@ -13,7 +13,7 @@
  */
 import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
-import { agentProcess, ascii, gitInfo, instanceOf, intercomKey, intercomUrl, slug } from './intercom-proc.mjs';
+import { agentProcess, ascii, gitInfo, instanceOf, intercomKey, intercomSetToken, intercomUrl, slug } from './intercom-proc.mjs';
 
 const base = intercomUrl(process.argv.includes('--url') ? process.argv[process.argv.indexOf('--url') + 1] : undefined);
 const key = intercomKey();
@@ -37,6 +37,7 @@ const headers = {
   'X-Session-Description': ascii([`repo ${git.repo}`, git.branch ? `rama ${git.branch}` : '', 'antigravity'].filter(Boolean).join(' - ')),
   ...(instance ? { 'X-Session-Instance': instance } : {}),
   ...(process.env.INTERCOM_SESSION ? { 'X-Session-Name': slug(process.env.INTERCOM_SESSION) } : {}),
+  ...(intercomSetToken() ? { 'X-Intercom-Set-Token': intercomSetToken() } : {}),
 };
 
 let sid = '';

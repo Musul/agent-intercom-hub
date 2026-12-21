@@ -69,7 +69,8 @@ let text = chat.text ?? '';
 if (chat.instance) {
   try {
     // node:http y no fetch: con fetch, salir justo después (process.exit) puede abortar el proceso en Windows.
-    const res = await postJson(`${base}/v1/tools/get_node_status`, { Authorization: `Bearer ${key}`, 'X-Session-Instance': chat.instance }, {}, 2000);
+    const setToken = (process.env.CLAUNCH_INTERCOM_SET_TOKEN ?? process.env.AGENT_INTERCOM_SET_TOKEN ?? '').trim();
+  const res = await postJson(`${base}/v1/tools/get_node_status`, { Authorization: `Bearer ${key}`, 'X-Session-Instance': chat.instance, ...(setToken ? { 'X-Intercom-Set-Token': setToken } : {}) }, {}, 2000);
     const j = res.body ?? {};
     if (res.status === 404) text = ''; // este chat no usa intercom
     else if (res.status === 409) text = 'intercom: sin nombre';

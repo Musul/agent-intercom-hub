@@ -30,7 +30,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { agentProcess, ascii, gitInfo, instanceAlive, instanceOf, intercomConfig, intercomKey, intercomUrl, messageNote, postJson } from './intercom-proc.mjs';
+import { agentProcess, ascii, gitInfo, instanceAlive, instanceOf, intercomConfig, intercomKey, intercomSetToken, intercomUrl, messageNote, postJson } from './intercom-proc.mjs';
 
 const { values } = parseArgs({ options: { client: { type: 'string' }, event: { type: 'string' }, url: { type: 'string' } } });
 const client = values.client === 'antigravity' || values.client === 'agy' ? 'antigravity' : values.client === 'claude' ? 'claude' : 'codex';
@@ -81,15 +81,29 @@ if (!chat.instance) done();
 const humanEvent = event === 'SessionStart' || event === 'UserPromptSubmit';
 // Claude Code: ¿recibe en vivo? Canal activo, terminal (vigilante con asyncRewake) o modo en vivo del IDE pedido a mano.
 const live = client === 'claude' && (chat.channel || process.env.CLAUDE_CODE_ENTRYPOINT === 'cli' || intercomConfig().ideLive === true);
-if (live && !humanEvent) done();
 
-const headers = { Authorization: `Bearer ${key}`, 'X-Session-Instance': chat.instance };
+const setToken = intercomSetToken();
+const headers = { Authorization: `Bearer ${key}`, 'X-Session-Instance': chat.instance, ...(setToken ? { 'X-Intercom-Set-Token': setToken } : {}) };
 async function post(path, body = {}, extra = {}) {
   return (await postJson(`${base}${path}`, { ...headers, ...extra }, body)).body ?? {};
+}
+// Fin de turno: avisar al set para marcar al miembro libre y despachar avisos pendientes (también con entrega en vivo).
+async function finishTurn() {
+  if (event !== 'Stop' || !setToken) return;
+  try {
+    await post('/v1/tools/turn_finished');
+  } catch {
+    /* sin red o servidor caído: el agente sigue como si nada */
+  }
+}
+if (live && !humanEvent) {
+  await finishTurn();
+  done();
 }
 
 let messages = [];
 try {
+  if (event === 'Stop') await finishTurn();
   if (event === 'SessionStart' && chatId) {
     // Qué conversación tiene este proceso y dónde trabaja: el servidor recupera su sesión o lo nombra con repo + rama.
     const dir = String(input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd());

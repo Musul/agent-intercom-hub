@@ -5,7 +5,7 @@
 comprometido. Sin dependencias: Node y el CLI de `docker`. Al terminar borra contenedores, volúmenes e imagen (`--keep` los conserva;
 `--only D` ejecuta un solo grupo). Sale con código ≠ 0 si algún ataque tiene éxito; deja `adversarial/report.json`.
 
-Necesita Docker y ~1,5 GiB de RAM libre; tarda unos 6–8 minutos. Última ejecución: **53/53 defensas aguantaron**.
+Necesita Docker y ~1,5 GiB de RAM libre; tarda unos 6–8 minutos. Última pasada completa: **59/60** (un `fetch failed` transitorio en la inundación por canal del grupo E; repetido `--only E`: **12/12**; `--only H`: **7/7**). Las 60 defensas han pasado con el código actual.
 
 ## Qué ataca
 
@@ -18,6 +18,7 @@ Necesita Docker y ~1,5 GiB de RAM libre; tarda unos 6–8 minutos. Última ejecu
 | **E. Agotamiento** | cuerpo de 10 MB, 8 subidas de 16 MiB a la vez en 256 MiB, 30 descargas de 16 MiB, llenar el almacén, 300 mensajes a un buzón, inundación por canal, 60 streams SSE, 20 esperas largas, 4000 peticiones con 150 conexiones, topes de canales/tareas, rate limit, fuerza bruta, `X-Forwarded-For` falso | `413/429/507`, sin OOM, cero 5xx; la IP falsa no evade el freno |
 | **F. Concurrencia** | 60 reclamos simultáneos de una tarea, 450 envíos con 150 `idempotencyKey`, orden FIFO, dos lectores del mismo buzón con tráfico | exactamente un ganador; 150 mensajes únicos; orden intacto; ninguna pérdida |
 | **G. Contenedor** | no root, raíz de solo lectura, sin capacidades, `kill -9` en plena carga, copia en caliente bajo carga, disco lleno, claves en los logs, `SIGTERM` con streams abiertos | 0 mensajes confirmados perdidos, `integrity_check` ok, recuperación tras disco lleno, salida limpia en < 8 s |
+| **H. Sets** | herramientas de set sin token, identidad suplantada por argumentos (`setId`/`memberId`/`fromMemberId`), token desconocido/de otro agente/duplicado/de set cerrado, IDOR entre sets y miembros (mensajes, tareas, consultas, esperas), 20 confirmaciones concurrentes de un traspaso con actualización bloqueada mientras está pendiente, 20 `cross_set_wait` del mismo miembro, mensajes/consultas de 12001 caracteres, JSON roto en handoff, policy `hold`/`off` sobre el pointer, tokens en listas/auditoría/logs | `400/401/403/404/409/413` sin 5xx ni filtración; una sola confirmación gana (`generation` +1 y 19 replays); 5 esperas admitidas y 15 `too_many_waits`; pointer retenido con `wake:false` y `off` rechazado; ningún token `aim_` aparece en listas, auditoría, respuestas ni logs |
 
 ## Hallazgos que la batería (o su preparación) sacó a la luz, ya corregidos
 

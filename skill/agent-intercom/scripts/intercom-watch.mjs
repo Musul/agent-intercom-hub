@@ -29,7 +29,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { agentProcess, instanceOf, intercomConfig, intercomKey, intercomUrl, kindLabel } from './intercom-proc.mjs';
+import { agentProcess, instanceOf, intercomConfig, intercomKey, intercomSetToken, intercomUrl, kindLabel } from './intercom-proc.mjs';
 
 const { values } = parseArgs({
   options: {
@@ -113,7 +113,7 @@ if (values['hook-context']) {
     try {
       const res = await fetch(`${url}/v1/tools/get_node_status`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${apiKey}`, 'X-Session-Instance': instance, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${apiKey}`, 'X-Session-Instance': instance, ...(intercomSetToken() ? { 'X-Intercom-Set-Token': intercomSetToken() } : {}), 'Content-Type': 'application/json' },
         body: '{}',
         signal: AbortSignal.timeout(5000),
       });
@@ -168,7 +168,7 @@ if (hookMode || values.auto) {
 const exitOnMessage = hookMode || !!values['exit-on-message'];
 const preview = Math.max(0, Math.min(500, Number(values.preview ?? 0) || 0));
 const waitMs = Math.max(1000, Math.min(25000, Number(values['wait-ms'] ?? 25000) || 25000));
-const headers = { Authorization: `Bearer ${key}`, 'X-Session-Harness': 'intercom-watch', ...identity };
+const headers = { Authorization: `Bearer ${key}`, 'X-Session-Harness': 'intercom-watch', ...(intercomSetToken() ? { 'X-Intercom-Set-Token': intercomSetToken() } : {}), ...identity };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const clean = (s, n) =>
   [...s].map((ch) => { const c = ch.charCodeAt(0); return c < 32 || c === 127 || c === 0x2028 || c === 0x2029 ? ' ' : ch; }).join('').replace(/ +/g, ' ').trim().slice(0, n);

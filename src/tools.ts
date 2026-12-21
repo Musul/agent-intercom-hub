@@ -8,6 +8,10 @@ import { pausedPairs, policyView, setPolicy } from './policy.ts';
 import { createWebLink } from './web.ts';
 import { one, run, labelOf, type Ctx, type SessionFull } from './store.ts';
 import { addProgress, addTask, claimTask, completeTask, listProgress, listTasks, releaseTask } from './tasks.ts';
+import {
+  crossSetInbox, crossSetReply, crossSetSend, crossSetWait, listSetsTool, proposalCreate, proposalsList, setBlockForStatus,
+  setContextTool, setMessageSend, setMessagesRead, setTaskCreate, setTaskHandoffConfirm, setTaskUpdate, setTasksList, turnFinished,
+} from './sets.ts';
 import { norm, ToolError } from './util.ts';
 
 type Json = Record<string, unknown>;
@@ -49,6 +53,7 @@ export const TOOLS: Tool[] = [
           identity: { scopeId: ctx.hub.cfg.scope, agentId: ctx.agent.id, named: false, suggestedName: suggest || null },
           agent,
           connection,
+          set: setBlockForStatus(ctx),
           warnings: [`Este chat aún no tiene nombre de sesión. Pregunta al usuario cómo quiere llamarla${suggest ? ` (sugerencia: «${suggest}»)` : ''} y llama a register_session.`, ...setup],
         };
       }
@@ -60,6 +65,8 @@ export const TOOLS: Tool[] = [
         connection,
         session: sessionView(ctx.hub, full, ctx.session.id, ctx.now),
         inbox: { pending },
+        // Identidad de set resuelta desde X-Intercom-Set-Token (null si la petición no la trae).
+        set: setBlockForStatus(ctx),
         // Quién puede despertar esta sesión y cuántas veces (lo decide su usuario con set_inbound_policy).
         inboundPolicy: policyView(ctx.hub, ctx.session, ctx.now),
         pausedConversations: pausedPairs(ctx.hub, ctx.session.id),
@@ -318,7 +325,152 @@ export const TOOLS: Tool[] = [
     inputSchema: obj({ question: str('The question.', { maxLength: 2000 }), options: list(str('Option.', { maxLength: 200 }), 'Suggested answers (max 10).', { maxItems: 10 }), person: str('Agent id of the person to ask (default: your own).', { maxLength: 48 }) }, ['question']),
     handler: (ctx, a: { question: string; options?: string[]; person?: string }) => askUser(ctx, a.question, a.options, a.person),
   },
+  // ───────────────────────── coordinación por sets (requiere X-Intercom-Set-Token) ─────────────────────────
+  {
+    name: 'set_context',
+    description: 'Set-scoped identity: current set, THIS member, main members, subagents, assigned tasks and coordination instructions. Identity comes ONLY from the X-Intercom-Set-Token header and the authenticated agent; no arguments accepted.',
+    inputSchema: obj(),
+    handler: (ctx) => setContextTool(ctx),
+  },
+  {
+    name: 'set_message_send',
+    description: 'Send a durable message inside THIS member\'s set (max 12000 chars). Give toMemberId, or replyTo a message sent to you; omit both to broadcast (no push pointer). delivery defaults to "principal" (subagent is not available in the hub). A pointer is left in the target session\'s normal inbox (kind "pointer") and respects its inbound policy and the loop guard; a held pointer has wake=false and heldReason. Returns duplicate=true on idempotent retries.',
+    inputSchema: obj({
+      toMemberId: str('Target member id in this set (from set_context).', { maxLength: 100 }),
+      replyTo: str('Id of a message THIS member received, to reply to its sender.', { maxLength: 100 }),
+      kind: str('message (default), decision, blocker or result.', { enum: ['message', 'decision', 'blocker', 'result'] }),
+      delivery: str('principal (default). subagent is not available in the hub.', { enum: ['principal', 'subagent'] }),
+      message: str('Message text (max 12000 chars).'),
+      idempotencyKey: str('Makes retries safe: same key + sender = same message.', { maxLength: 120 }),
+    }, ['message']),
+    handler: (ctx, a: { toMemberId?: string; replyTo?: string; kind?: string; delivery?: string; message: string; idempotencyKey?: string }) => setMessageSend(ctx, a),
+  },
+  {
+    name: 'set_messages_read',
+    description: 'Read set messages visible to THIS member (broadcasts, ones sent to you, and your own), with responseStatus (broadcast / queued / delivered_no_reply_yet / answered), notifyStatus and any reply. Marks delivered_at on messages addressed to you. Use afterId (a message id) as cursor and limit (1..200, default 50).',
+    inputSchema: obj({
+      afterId: str('Only messages after this message id (cursor).', { maxLength: 100 }),
+      limit: int('Max messages (default 50, max 200).', { minimum: 1, maximum: 200 }),
+    }),
+    handler: (ctx, a: { afterId?: string; limit?: number }) => setMessagesRead(ctx, a),
+  },
+  {
+    name: 'turn_finished',
+    description: 'Mark THIS set member as idle and dispatch pending pointers (set messages, cross-set requests/replies, task handoffs that could not be notified earlier). Call it when your turn ends.',
+    inputSchema: obj(),
+    handler: (ctx) => turnFinished(ctx),
+  },
+  {
+    name: 'set_tasks_list',
+    description: 'List assigned tasks of THIS set (status, assignee, generation, pendingHandoffId, events).',
+    inputSchema: obj(),
+    handler: (ctx) => setTasksList(ctx),
+  },
+  {
+    name: 'set_task_create',
+    description: 'Lead only: assign a task (status "todo") to an existing member of THIS set (from set_context), with instructions (max 16000 chars). Idempotent with idempotencyKey. Leaves a notification pointer in the assignee session\'s normal inbox.',
+    inputSchema: obj({
+      assigneeMemberId: str('Member id in this set.', { maxLength: 100 }),
+      title: str('Task title (max 200 chars).', { maxLength: 200 }),
+      instructions: str('Self-contained instructions (max 16000 chars).', { maxLength: 16000 }),
+      idempotencyKey: str('Makes retries safe: same key in this set = same task.', { maxLength: 120 }),
+    }, ['assigneeMemberId', 'title', 'instructions']),
+    handler: (ctx, a: { assigneeMemberId: string; title: string; instructions: string; idempotencyKey?: string }) => setTaskCreate(ctx, a),
+  },
+  {
+    name: 'set_task_update',
+    description: 'Update a task assigned to THIS member: status (todo / in_progress / blocked / done) and optional progress note (max 12000 chars). Blocked while a handoff is awaiting confirmation. Records task events.',
+    inputSchema: obj({
+      taskId: str('Task id.', { maxLength: 100 }),
+      status: str('todo, in_progress, blocked or done.', { enum: ['todo', 'in_progress', 'blocked', 'done'] }),
+      note: str('Optional progress note (max 12000 chars).'),
+      progress: str('Alias of note.'),
+    }, ['taskId', 'status']),
+    handler: (ctx, a: { taskId: string; status: string; note?: string; progress?: string }) => setTaskUpdate(ctx, a),
+  },
+  {
+    name: 'set_task_handoff_confirm',
+    description: 'Only the destination member confirms a handoff prepared with POST /v1/tasks/:id/handoff: atomically transfers the task and increments its generation. Replays are idempotent (alreadyConfirmed=true).',
+    inputSchema: obj({ transferId: str('Handoff id (hof_…) from the notification.', { maxLength: 100 }) }, ['transferId']),
+    handler: (ctx, a: { transferId: string }) => setTaskHandoffConfirm(ctx, a),
+  },
+  {
+    name: 'proposal_create',
+    description: 'Propose a shared change or decision for THIS set (title max 200, proposal max 16000). It stays pending until a HUMAN approves or rejects it with the admin CLI; there is no agent tool to decide proposals. Idempotent with idempotencyKey.',
+    inputSchema: obj({
+      title: str('Short title (max 200 chars).', { maxLength: 200 }),
+      proposal: str('Proposal body (max 16000 chars).'),
+      idempotencyKey: str('Makes retries safe.', { maxLength: 120 }),
+    }, ['title', 'proposal']),
+    handler: (ctx, a: { title: string; proposal: string; idempotencyKey?: string }) => proposalCreate(ctx, a),
+  },
+  {
+    name: 'proposals_list',
+    description: 'List proposals of THIS set with their status (pending / approved / rejected), author and decision.',
+    inputSchema: obj(),
+    handler: (ctx) => proposalsList(ctx),
+  },
+  {
+    name: 'list_sets',
+    description: 'List other ACTIVE sets you can query: opaque setId, name, member count and lead count. Never exposes tokens, paths or members of your own set.',
+    inputSchema: obj(),
+    handler: (ctx) => listSetsTool(ctx),
+  },
+  {
+    name: 'cross_set_send',
+    description: 'Send a durable query to the lead of another active set (targetSetId from list_sets; max 12000 chars). delivery defaults to "principal" (subagent is not available in the hub). Idempotent with idempotencyKey. A pointer is left in the lead\'s normal inbox; use cross_set_wait to wait for the reply. Does not share private histories.',
+    inputSchema: obj({
+      targetSetId: str('Target set id from list_sets.', { maxLength: 100 }),
+      message: str('Question text (max 12000 chars).'),
+      delivery: str('principal (default). subagent is not available in the hub.', { enum: ['principal', 'subagent'] }),
+      idempotencyKey: str('Makes retries safe.', { maxLength: 120 }),
+    }, ['targetSetId', 'message']),
+    handler: (ctx, a: { targetSetId: string; message: string; idempotencyKey?: string; delivery?: string }) => crossSetSend(ctx, a),
+  },
+  {
+    name: 'cross_set_inbox',
+    description: 'Read incoming cross-set requests addressed to THIS member (pending/delivered) and replies received to your own queries.',
+    inputSchema: obj(),
+    handler: (ctx) => crossSetInbox(ctx),
+  },
+  {
+    name: 'cross_set_wait',
+    description: 'Wait (bounded, 1..120 s, default 30 s) for the reply to one of YOUR cross-set requests. Returns status "answered" with the message, or "pending" if the timeout expires (the request stays in the inbox). Waiter count is capped per member.',
+    inputSchema: obj({
+      requestId: str('Request id returned by cross_set_send.', { maxLength: 100 }),
+      timeoutMs: int('Max wait in ms (default 30000, min 1000, max 120000).', { minimum: 1000, maximum: 120000 }),
+    }, ['requestId']),
+    handler: (ctx, a: { requestId: string; timeoutMs?: number }) => crossSetWait(ctx, a),
+  },
+  {
+    name: 'cross_set_reply',
+    description: 'Reply to an incoming cross-set request addressed to THIS member (request_status becomes answered atomically). Idempotent with idempotencyKey. Leaves a pointer in the original requester\'s normal inbox.',
+    inputSchema: obj({
+      requestId: str('Incoming request id.', { maxLength: 100 }),
+      message: str('Answer text (max 12000 chars).'),
+      delivery: str('principal (default). subagent is not available in the hub.', { enum: ['principal', 'subagent'] }),
+      idempotencyKey: str('Makes retries safe.', { maxLength: 120 }),
+    }, ['requestId', 'message']),
+    handler: (ctx, a: { requestId: string; message: string; idempotencyKey?: string; delivery?: string }) => crossSetReply(ctx, a),
+  },
 ];
+
+/** Herramientas que solo leen (no modifican estado del espacio de trabajo). */
+const READ_ONLY = new Set([
+  'get_node_status', 'list_peers', 'list_channels', 'read_channel', 'list_tasks', 'list_task_progress',
+  'list_attachments', 'read_attachment', 'list_output_streams', 'read_output', 'message_receipt',
+  'set_context', 'set_messages_read', 'set_tasks_list', 'proposals_list', 'list_sets', 'cross_set_inbox', 'cross_set_wait',
+]);
+
+/** Catálogo con anotaciones MCP (tools/list y /v1/tools usan exactamente esto). */
+export function toolList() {
+  return TOOLS.map((t) => ({
+    name: t.name,
+    description: t.description,
+    inputSchema: t.inputSchema,
+    annotations: { readOnlyHint: READ_ONLY.has(t.name), destructiveHint: false, openWorldHint: false },
+  }));
+}
 
 const BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
 export const findTool = (name: string): Tool | undefined => BY_NAME.get(name);
@@ -332,6 +484,7 @@ export function validate(schema: Json, value: unknown, path = 'arguments'): stri
   if (t && !(t === actual || (t === 'number' && actual === 'integer'))) return `${path} debe ser ${t} (llegó ${actual})`;
   if (schema.enum && !(schema.enum as unknown[]).includes(value)) return `${path} debe ser uno de: ${(schema.enum as unknown[]).join(', ')}`;
   if (typeof value === 'string') {
+    if (typeof schema.minLength === 'number' && value.length < schema.minLength) return `${path} necesita al menos ${schema.minLength} caracteres`;
     if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) return `${path} pasa de ${schema.maxLength} caracteres`;
   }
   if (typeof value === 'number') {

@@ -50,6 +50,25 @@ describe('HTTP y protocolo MCP', () => {
     assert.equal(n.status, 202);
   });
 
+  it('anotaciones en tools/list y /v1/tools: todas las herramientas, readOnlyHint por herramienta', async () => {
+    const { body } = await rpc(b.base, key, 's1', 'tools/list');
+    const tools = body.result.tools as { name: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean } }[];
+    assert.ok(tools.length >= 40);
+    for (const n of ['set_context', 'set_message_send', 'turn_finished', 'set_task_create', 'proposal_create', 'cross_set_wait']) assert.ok(tools.some((t) => t.name === n), n);
+    for (const t of tools) {
+      assert.ok(t.annotations, `${t.name} sin annotations`);
+      assert.equal(typeof t.annotations.readOnlyHint, 'boolean', t.name);
+      assert.equal(t.annotations.destructiveHint, false, t.name);
+      assert.equal(t.annotations.openWorldHint, false, t.name);
+    }
+    assert.equal(tools.find((t) => t.name === 'get_node_status')!.annotations.readOnlyHint, true);
+    assert.equal(tools.find((t) => t.name === 'set_context')!.annotations.readOnlyHint, true);
+    assert.equal(tools.find((t) => t.name === 'turn_finished')!.annotations.readOnlyHint, false);
+    const rest = await j(await fetch(`${b.base}/v1/tools`, { headers: auth(key) }));
+    assert.equal(rest.tools.length, tools.length);
+    for (const t of rest.tools) assert.deepEqual(Object.keys(t.annotations).sort(), ['destructiveHint', 'openWorldHint', 'readOnlyHint']);
+  });
+
   it('método desconocido, herramienta desconocida, argumentos inválidos y lote', async () => {
     assert.equal((await rpc(b.base, key, 's1', 'nada/que/ver')).body.error.code, -32601);
     assert.equal((await rpc(b.base, key, 's1', 'tools/call', { name: 'no_existe' })).body.error.code, -32602);

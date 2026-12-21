@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { restoreBackup, scheduledBackup, testRestore, verifyBackup } from '../src/admin.ts';
 import { openDb } from '../src/db.ts';
-import { boot, j, tool, type Booted } from './helpers.ts';
+import { addSetMember, createSet } from '../src/sets.ts';
+import { boot, j, tool, toolX, type Booted } from './helpers.ts';
 
 describe('copias programadas, ensayo de restauración y salud', () => {
   let b: Booted;
@@ -18,6 +19,12 @@ describe('copias programadas, ensayo de restauración y salud', () => {
     const kb = b.agent('beto');
     await tool(b.base, kb, 'web', 'get_node_status');
     await tool(b.base, ka, 'api', 'message_peer', { peer: 'beto/web', message: 'pendiente que debe sobrevivir' });
+    const set = createSet(b.hub, 'equipo-bk');
+    const ma = addSetMember(b.hub, set.id, 'ana', { role: 'lead', name: 'ana-bk' });
+    const mb = addSetMember(b.hub, set.id, 'beto', { role: 'member', name: 'beto-bk' });
+    await toolX(b.base, ka, 'api', { 'X-Intercom-Set-Token': ma.token }, 'set_context');
+    await toolX(b.base, kb, 'web', { 'X-Intercom-Set-Token': mb.token }, 'set_context');
+    await toolX(b.base, ka, 'api', { 'X-Intercom-Set-Token': ma.token }, 'set_message_send', { toMemberId: mb.member.id, message: 'mensaje de set que debe sobrevivir' });
   });
   after(async () => {
     await b.close();
@@ -32,15 +39,21 @@ describe('copias programadas, ensayo de restauración y salud', () => {
     const v = verifyBackup(files[2]!);
     assert.equal(v.integrity, 'ok');
     assert.equal(v.agents, 2);
-    assert.equal(v.messages, 1);
+    assert.equal(v.messages, 2);
+    assert.equal(v.sets, 1);
+    assert.equal(v.setMembers, 2);
+    assert.equal(v.setMessages, 1);
+    assert.equal(v.setRequests, 0);
+    assert.equal(v.proposals, 0);
   });
 
   it('ensayo de restauración: abre, migra y lee la copia sin tocar producción', () => {
     const copy = join(dir, 'copias', 'intercom-20261122-030000.db');
     const r = testRestore(copy);
     assert.equal(r.ok, true);
-    assert.equal(r.pendingMessages, 1);
+    assert.equal(r.pendingMessages, 2);
     assert.equal(r.sessionsReadable, 2);
+    assert.equal(r.setMembersReadable, 2);
   });
 
   it('restaurar: no pisa sin --force; con --force aparta la base actual y deja los datos', () => {
@@ -52,7 +65,9 @@ describe('copias programadas, ensayo de restauración y salud', () => {
     assert.equal(r.restored, target);
     assert.ok(readdirSync(join(dir, 'prod')).some((f) => f.includes('.pre-restore-')), 'la base anterior queda aparte');
     const db = openDb(target);
-    assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE state = 'queued'`).get() as { n: number }).n, 1);
+    assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE state = 'queued'`).get() as { n: number }).n, 2);
+    assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM set_messages`).get() as { n: number }).n, 1);
+    assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM set_members`).get() as { n: number }).n, 2);
     db.close();
   });
 

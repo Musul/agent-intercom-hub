@@ -136,7 +136,11 @@ export function verifyBackup(file: string) {
         return null;
       }
     };
-    return { file, bytes: statSync(file).size, schema: version, integrity, agents: count('agents'), keys: count('api_keys'), sessions: count('sessions'), messages: count('messages'), tasks: count('tasks') };
+    return {
+      file, bytes: statSync(file).size, schema: version, integrity,
+      agents: count('agents'), keys: count('api_keys'), sessions: count('sessions'), messages: count('messages'), tasks: count('tasks'),
+      sets: count('sets'), setMembers: count('set_members'), setMessages: count('set_messages'), setRequests: count('set_requests'), proposals: count('proposals'),
+    };
   } finally {
     db.close();
   }
@@ -156,8 +160,9 @@ export function testRestore(file: string) {
     try {
       const sessions = (db.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n;
       const pending = (db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE state IN ('queued','delivered')`).get() as { n: number }).n;
+      const setMembers = (db.prepare('SELECT COUNT(*) AS n FROM set_members').get() as { n: number }).n;
       const schema = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-      return { ...info, restoredSchema: schema, sessionsReadable: sessions, pendingMessages: pending, ok: true };
+      return { ...info, restoredSchema: schema, sessionsReadable: sessions, pendingMessages: pending, setMembersReadable: setMembers, ok: true };
     } finally {
       db.close();
     }

@@ -222,7 +222,10 @@ export function gitInfo(cwd = process.cwd()) {
 
 /** Cómo se nombra el tipo de un mensaje (igual en servidor y clientes). */
 export const kindLabel = (kind, mode) =>
-  kind === 'channel' ? 'aviso de canal' : kind === 'human' ? 'respuesta de una persona' : kind === 'task' ? 'aviso de tarea' : kind === 'system' ? 'aviso del servidor' : mode;
+  kind === 'channel' ? 'aviso de canal' : kind === 'human' ? 'respuesta de una persona' : kind === 'task' ? 'aviso de tarea' : kind === 'system' ? 'aviso del servidor' : kind === 'pointer' ? 'aviso de coordinación' : mode;
+
+/** Token de miembro de set (lo inyecta claunch al abrir la sesión; nunca se escribe en configs). */
+export const intercomSetToken = () => (process.env.CLAUNCH_INTERCOM_SET_TOKEN ?? process.env.AGENT_INTERCOM_SET_TOKEN ?? '').trim();
 
 /** La llave: AGENT_INTERCOM_KEY o, si el cliente no pasa el entorno, ~/.agentintercom/agent.key. */
 export function intercomKey() {
