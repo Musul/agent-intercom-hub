@@ -1,6 +1,6 @@
 {
   "name": "agent-intercom-hub",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Servidor MCP para que sesiones de agentes (de cualquier harness) se hablen entre sí, con sesiones con nombre por identidad.",
   "private": true,
   "type": "module",
